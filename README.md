@@ -1,5 +1,7 @@
 # Being Bridge
 
+**[v0.3.1 預覽版](https://github.com/hanktsui96/being-bridge/releases/tag/v0.3.1)** · [下載原始碼 ZIP](https://github.com/hanktsui96/being-bridge/archive/refs/tags/v0.3.1.zip) · [下載原始碼 tar.gz](https://github.com/hanktsui96/being-bridge/archive/refs/tags/v0.3.1.tar.gz) · **[繁中安裝說明](https://github.com/hanktsui96/being-bridge/blob/v0.3.1/docs/M1.md#從原始碼建置)**
+
 在 Mac 上把正在播放的聲音轉成原文與繁簡中文字幕。選取播放器或其他正在出聲的程式，字幕會浮在原視窗上方，也可以同時顯示繁體與簡體。
 
 - 自動辨識語言，也可以手動指定。開啟雙模型複核時，兩份辨識有差異會一起顯示。
