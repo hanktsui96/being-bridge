@@ -1,0 +1,173 @@
+// macOS 啟動回歸測試。參數是要以前景 LaunchServices 開啟的 .app 路徑。
+// 使用既有的輔助使用權限讀取測試實例的視窗與選單，完全不啟動擷取。
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#include <errno.h>
+#include <signal.h>
+
+static double now(void) { return NSProcessInfo.processInfo.systemUptime; }
+
+static void tick(void) {
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.08]];
+}
+
+static id attr(id node, CFStringRef key) {
+    if (!node) return nil;
+    CFTypeRef result = NULL;
+    return AXUIElementCopyAttributeValue((__bridge AXUIElementRef)node, key, &result) == kAXErrorSuccess
+        ? CFBridgingRelease(result) : nil;
+}
+
+static id find(id node, NSString *role, NSString *label) {
+    if ([attr(node, kAXRoleAttribute) isEqual:role] &&
+        ([attr(node, kAXValueAttribute) isEqual:label] || [attr(node, kAXTitleAttribute) isEqual:label])) return node;
+    for (id child in attr(node, kAXChildrenAttribute)) {
+        id match = find(child, role, label);
+        if (match) return match;
+    }
+    return nil;
+}
+
+static id captionWindow(id application) {
+    for (id window in attr(application, kAXWindowsAttribute)) {
+        if ([attr(window, kAXTitleAttribute) isEqual:@"Being Bridge · 即時字幕"] &&
+            ![attr(window, kAXMinimizedAttribute) boolValue]) return window;
+    }
+    return nil;
+}
+
+// 輔助使用介面有時仍保留隱藏視窗，另用 WindowServer 的螢幕上清單核對實際面板。
+static CGWindowID visiblePanel(pid_t pid, id window) {
+    CGPoint position;
+    CGSize size;
+    id point = attr(window, kAXPositionAttribute), extent = attr(window, kAXSizeAttribute);
+    if (!point || !extent ||
+        !AXValueGetValue((__bridge AXValueRef)point, kAXValueTypeCGPoint, &position) ||
+        !AXValueGetValue((__bridge AXValueRef)extent, kAXValueTypeCGSize, &size)) return 0;
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID));
+    for (NSDictionary *entry in windows) {
+        if ([entry[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid ||
+            [entry[(__bridge NSString *)kCGWindowLayer] intValue] != NSFloatingWindowLevel ||
+            [entry[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0) continue;
+        CGRect bounds;
+        if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)entry[(__bridge NSString *)kCGWindowBounds], &bounds)
+            && fabs(position.x - bounds.origin.x) < 2 && fabs(position.y - bounds.origin.y) < 2
+            && fabs(size.width - bounds.size.width) < 2 && fabs(size.height - bounds.size.height) < 2)
+            return [entry[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+    }
+    return 0;
+}
+
+static BOOL press(id node) {
+    return node && AXUIElementPerformAction((__bridge AXUIElementRef)node, kAXPressAction) == kAXErrorSuccess;
+}
+
+static BOOL exited(NSRunningApplication *app) {
+    return app.terminated || (kill(app.processIdentifier, 0) == -1 && errno == ESRCH);
+}
+
+static BOOL checkLaunch(NSRunningApplication *app) {
+    pid_t pid = app.processIdentifier;
+    id application = CFBridgingRelease(AXUIElementCreateApplication(pid));
+    double deadline = now() + 12;
+    id panel = nil;
+    CGWindowID number = 0;
+    while (now() < deadline && !app.terminated) {
+        tick();
+        panel = captionWindow(application);
+        number = visiblePanel(pid, panel);
+        if (number && app.active) break;
+    }
+    if (!number || !app.active) {
+        printf("FAIL foreground_caption_window pid=%d active=%d alive=%d ax_window=%d onscreen_panel=%d\n",
+               pid, app.active, !app.terminated, panel != nil, number != 0);
+        return NO;
+    }
+
+    // 載入完成後的語言列表含 (he)，開機時的七個預設選項不含這個語種。
+    NSString *name = [[[NSLocale alloc] initWithLocaleIdentifier:@"zh_Hant_TW"] localizedStringForLanguageCode:@"he"];
+    NSString *expandedItem = [NSString stringWithFormat:@"%@ (he)", name ?: @"he"];
+    BOOL loaded = NO;
+    deadline = now() + 8;
+    while (!loaded && now() < deadline && !app.terminated) {
+        id popup = find(panel, @"AXPopUpButton", @"自動辨識");
+        if (!press(popup)) { tick(); continue; }
+        tick();
+        loaded = find(popup, @"AXMenuItem", expandedItem) != nil;
+        id selected = find(popup, @"AXMenuItem", @"自動辨識");
+        if (!press(selected)) { puts("FAIL close_language_menu"); return NO; }
+        tick();
+    }
+    if (!loaded) { puts("FAIL async_language_menu"); return NO; }
+
+    double start = now();
+    unsigned samples = 0;
+    do {
+        tick();
+        if (app.terminated || visiblePanel(pid, captionWindow(application)) != number) {
+            puts("FAIL caption_window_disappeared");
+            return NO;
+        }
+        samples++;
+    } while (now() - start < 4.0);
+    printf("foreground=1 async_menu=ready stable_seconds=%.3f visible_samples=%u\n", now() - start, samples);
+    return YES;
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        if (argc != 2) { fputs("usage: m1_launch APP_PATH\n", stderr); return 64; }
+        if (!AXIsProcessTrusted()) { fputs("test_requires_existing_accessibility_permission\n", stderr); return 77; }
+        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[1]]].URLByResolvingSymlinksInPath;
+        NSString *identifier = [NSBundle bundleWithURL:url].bundleIdentifier;
+        if (!identifier.length) { fputs("invalid_bundle\n", stderr); return 64; }
+        NSMutableSet *existing = [NSMutableSet set];
+        for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications)
+            [existing addObject:@(app.processIdentifier)];
+
+        NSWorkspaceOpenConfiguration *config = NSWorkspaceOpenConfiguration.configuration;
+        config.createsNewApplicationInstance = YES;
+        config.activates = YES;
+        __block NSRunningApplication *launched = nil;
+        __block BOOL complete = NO;
+        [NSWorkspace.sharedWorkspace openApplicationAtURL:url configuration:config completionHandler:
+         ^(NSRunningApplication *app, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (error) fprintf(stderr, "LaunchServices error %ld\n", (long)error.code);
+                launched = app;
+                complete = YES;
+            });
+        }];
+        double deadline = now() + 15;
+        while (!complete && now() < deadline) tick();
+        if (!launched || launched.processIdentifier <= 0 ||
+            [existing containsObject:@(launched.processIdentifier)] || ![identifier isEqual:launched.bundleIdentifier] ||
+            ![url.path isEqual:launched.bundleURL.URLByResolvingSymlinksInPath.path]) {
+            fputs("did_not_confirm_new_instance\n", stderr);
+            return 1;
+        }
+        printf("new_pid=%d\n", launched.processIdentifier);
+        BOOL healthy = checkLaunch(launched);
+        AXError closeStatus = kAXErrorInvalidUIElement;
+        if (healthy) {
+            id app = CFBridgingRelease(AXUIElementCreateApplication(launched.processIdentifier));
+            id close = attr(captionWindow(app), kAXCloseButtonAttribute);
+            if (close) closeStatus = AXUIElementPerformAction((__bridge AXUIElementRef)close, kAXPressAction);
+        }
+        if (healthy) {
+            deadline = now() + 5;
+            while (!exited(launched) && now() < deadline) tick();
+        }
+        // NSApp 可能在送出 AX 回覆前已退出；先記錄紅鈕結果，再考慮清理測試程序。
+        BOOL closed = (closeStatus == kAXErrorSuccess || closeStatus == kAXErrorCannotComplete) && exited(launched);
+        if (!exited(launched)) {
+            [launched terminate];
+            deadline = now() + 6;
+            while (!exited(launched) && now() < deadline) tick();
+        }
+        printf("close_ax_status=%d idle_red_close_quit=%d cleanup_terminated=%d\n",
+               closeStatus, closed, exited(launched));
+        return healthy && closed ? 0 : 1;
+    }
+}

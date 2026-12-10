@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>local.beingbridge.m0.probe</string>
+    <key>CFBundleExecutable</key><string>BeingBridgeM0Probe</string>
+    <key>CFBundleDisplayName</key><string>Being Bridge M0</string>
+    <key>CFBundleName</key><string>Being Bridge M0</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>0.1</string>
+    <key>LSMinimumSystemVersion</key><string>14.2</string>
+    <key>LSUIElement</key><true/>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>擷取你選定的播放程序，供本機雙語字幕或測試電平使用。預設不儲存原始音訊。</string>
+</dict>
+</plist>

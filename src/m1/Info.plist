@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleIdentifier</key><string>local.beingbridge.captions</string>
+    <key>CFBundleExecutable</key><string>BeingBridgeCaptions</string>
+    <key>CFBundleName</key><string>Being Bridge</string>
+    <key>CFBundleDisplayName</key><string>Being Bridge</string>
+    <key>CFBundleIconFile</key><string>BeingBridge.icns</string>
+    <key>CFBundleShortVersionString</key><string>0.3.1</string>
+    <key>CFBundleVersion</key><string>4</string>
+    <key>CFBundleDevelopmentRegion</key><string>zh-Hant</string>
+    <key>LSMinimumSystemVersion</key><string>14.2</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSAudioCaptureUsageDescription</key><string>Being Bridge 需要讀取您選定程式的播放音訊，以在這台 Mac 辨識語音並顯示雙語字幕。</string>
+</dict>
+</plist>

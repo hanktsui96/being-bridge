@@ -1,0 +1,45 @@
+# 本地環境與憑證
+.DS_Store
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+*.pyc
+node_modules/
+
+# 建置與模型
+.build/
+DerivedData/
+build/
+dist/
+*.app/
+*.dmg
+*.pkg
+models/
+*.bin
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.onnx
+
+# 個人音訊、對話、診斷與世界資料
+.private/
+reports/
+recordings/
+transcripts/
+*.log
+*.wav
+*.mp3
+*.m4a
+*.mp4
+*.mov
+*.srt
+*.vtt
+
+# 編輯器與本地個人設定
+.idea/
+.vscode/
+.codex/local*
