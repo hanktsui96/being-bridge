@@ -12,6 +12,6 @@
     <key>LSMinimumSystemVersion</key><string>14.2</string>
     <key>LSUIElement</key><true/>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>擷取你選定的播放程序，供本機雙語字幕或測試電平使用。預設不儲存原始音訊。</string>
+    <string>擷取全機或指定程式的播放音訊，供本機雙語字幕或測試電平使用。</string>
 </dict>
 </plist>

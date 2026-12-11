@@ -22,12 +22,12 @@ SYSTEM_MESSAGE = """你是現場字幕譯者。將使用者提供的一段原語
 不要加來源標籤、解釋、推測或沒有說出的內容。只在 translation 欄位給出本句譯文。"""
 
 
-def _ollama(path, payload=None, read=None):
+def _ollama(path, payload=None, read=None, timeout=60):
     # 固定數字回環位址，HTTPConnection 不使用環境代理、不跟隨重新導向。
     port = int(os.environ.get("BEING_BRIDGE_OLLAMA_PORT", "11434"))
     if not 0 < port < 65536:
         raise ValueError("本機 Ollama 的連接埠無效")
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode()
         connection.request("GET" if body is None else "POST", path, body,
@@ -80,14 +80,14 @@ def _stream_result(response, on_partial):
 class Translator:
     """需已啟動 Ollama 並在本機存有 qwen3:14b 模型權重。"""
 
-    def __init__(self):
+    def __init__(self, timeout=60):
         # 只接受本機 GGUF 權重。Ollama 也能代理遠端模型，不能只檢查服務位址。
-        available = _ollama("/api/tags").get("models", [])
+        available = _ollama("/api/tags", timeout=timeout).get("models", [])
         if not any(item.get("name") == MODEL and item.get("details", {}).get("format") == "gguf"
                    and item.get("details", {}).get("family") == "qwen3"
                    and not item.get("remote_model") for item in available):
             raise RuntimeError(f"本機缺少 {MODEL} 的 GGUF 權重。")
-        info = _ollama("/api/show", {"model": MODEL})
+        info = _ollama("/api/show", {"model": MODEL}, timeout=timeout)
         if (info.get("remote_model") or info.get("remote_host")
                 or info.get("model_info", {}).get("general.architecture") != "qwen3"):
             raise RuntimeError(f"無法確認 {MODEL} 是本機 Qwen3 模型。")

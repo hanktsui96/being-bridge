@@ -13,6 +13,8 @@
 
 @interface DesktopCaptions : NSObject
 @property (nonatomic, readonly) NSPanel *panel;
+@property (nonatomic) BOOL framed;
+@property (nonatomic, copy) NSString *notice;
 @property (nonatomic) BOOL positioning;
 @property (nonatomic, copy) void (^didPosition)(void);
 - (void)showOnScreen:(NSScreen *)screen;

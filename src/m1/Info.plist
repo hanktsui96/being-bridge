@@ -8,11 +8,13 @@
     <key>CFBundleName</key><string>Being Bridge</string>
     <key>CFBundleDisplayName</key><string>Being Bridge</string>
     <key>CFBundleIconFile</key><string>BeingBridge.icns</string>
-    <key>CFBundleShortVersionString</key><string>0.3.1</string>
-    <key>CFBundleVersion</key><string>4</string>
+    <key>CFBundleShortVersionString</key><string>0.5.0</string>
+    <key>CFBundleVersion</key><string>8</string>
     <key>CFBundleDevelopmentRegion</key><string>zh-Hant</string>
     <key>LSMinimumSystemVersion</key><string>14.2</string>
     <key>NSHighResolutionCapable</key><true/>
-    <key>NSAudioCaptureUsageDescription</key><string>Being Bridge 需要讀取您選定程式的播放音訊，以在這台 Mac 辨識語音並顯示雙語字幕。</string>
+    <key>NSAudioCaptureUsageDescription</key><string>按「開始」後，Being Bridge 會擷取 Mac 全機或所選程式的播放音訊，在本機辨識並顯示雙語字幕。</string>
+    <key>NSLocalNetworkUsageDescription</key><string>選擇 Steam Deck 時，Being Bridge 經家庭區網接收播放聲音，並將字幕傳回掌機。</string>
+    <key>NSRemovableVolumesUsageDescription</key><string>Being Bridge 需要讀取工作碟上的本機模型、音訊工具及您設定的 Deck 連線資料。</string>
 </dict>
 </plist>

@@ -34,13 +34,17 @@ TMPDIR="$work/tmp/" CLANG_MODULE_CACHE_PATH="$work/cache" \
 
 [七句合成音與 30 分鐘播放測試](run_m1.py)沿用同一播放器與擷取路徑，記錄實際播放時刻以計算延遲。第一次測試以 macOS 的 Daniel、Sinji、Meijia、Kyoko、Yuna、Kanya 聲音產生音檔。`say -v '?'` 可列出已安裝的聲音。[操作命令](../docs/M1.md#重現與除錯)
 
+使用 `/usr/bin/python3 -B tests/run_m1.py --quick --dense --asr auto --music` 可在七句之間保留約 0.9 秒停頓並加入固定合成配樂。配樂整段均方根電平比同長且包含停頓的語音低 20 分貝。拿掉 `--music` 可測無配樂版本。配對失敗、漏掉參考詞或顛倒指定時間的肯定與否定會回傳非零狀態。這項判定只針對參考句，仍應逐句看譯文。用 `BEING_BRIDGE_VOCABULARY` 設定命令列測試的專名提示，這不會修改圖形程式的偏好設定。
+
 桌面字幕的原生測試會打開測試專用視窗，送入含數字與否定詞的字幕修訂，比對中文位置的像素、逐步揭露的文字、拖動後的鎖定狀態及歷史回看位置。測試也會讓後句搶先、讓前句的定稿晚到，並啟動測試子程序核對自然退出及手動暫停。最後一句的約十二秒停留按實際時間測量。
+
+透明字幕框的回歸會從模式按鈕切換，拖動框內與右下角，比對縮放前後的視窗尺寸和字形像素，再重建字幕面板核對還原。如果測試程序沒有連上桌面，在測試執行檔後加上 `--offscreen` 可用 1440 × 900 點的模擬螢幕範圍執行。其他前景程式的實際點擊穿透與全螢幕疊放需在圖形桌面驗收。
 
 ```bash
 work=$(cd "${BEING_BRIDGE_WORK:-$PWD/.build/m1}" && pwd -P)
 export TMPDIR="$work/tmp/" CLANG_MODULE_CACHE_PATH="$work/cache"
 xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -mmacosx-version-min=14.2 -framework Cocoa \
-  tests/m1_desktop_captions.m src/m1/CaptionLine.m src/m1/DesktopCaptions.m \
+  tests/m1_desktop_captions.m src/m1/CaptionLine.m src/m1/DesktopCaptions.m src/m1/DeckDisplay.m \
   -o "$work/tmp/m1_desktop_captions"
 "$work/tmp/m1_desktop_captions"
 ```
@@ -50,3 +54,26 @@ Python 單元測試可直接從專案根目錄執行。
 ```sh
 /usr/bin/python3 -B -m unittest discover -s tests -p 'test_*.py'
 ```
+
+### Steam Deck 播放來源
+
+將 `tests/steamdeck_audio.py` 和 Deck 端程式放到同一台 SteamOS 設備，在 Deck 指定可寫的工作目錄執行。測試建立獨立的 PipeWire 音訊服務，僅啟用軟體播放輸出。用三個頻率核對同時播放、單一來源隔離、預設輸出切換與來源結束，全程不更換日常桌面的音訊裝置。
+
+```sh
+python3 -B steamdeck_audio.py --helper "$HOME/.local/share/being-bridge/deck.py" --work "$PWD"
+```
+
+### Deck 旅行口譯
+
+將本目錄的 `steamdeck_travel.py`、`steamdeck_travel_timing.py` 和 `steamdeck_conversation.py` 放進掌機安裝目錄的 `work`。在 Deck 桌面的終端機執行以下測試，系統的 Wi-Fi 狀態不受影響。第一個測試使用臨時設定及模擬翻譯服務，檢查操作和離線通訊。第二個測試需掌機模型完成部署，將一段授權短句依原速交給真實語音及文字模型，輸出初始化時間及句尾至各項結果的秒數。輸入為 16 kHz 單聲道 PCM16 WAV。
+
+```sh
+cd "$HOME/.local/share/being-bridge"
+unshare -Urn sh -c 'ip link set lo up && python3 -B work/steamdeck_travel.py --app-dir . --work work'
+unshare -Urn sh -c 'ip link set lo up && python3 -B work/steamdeck_travel_timing.py --app-dir . --wav work/fixtures/english.wav --source en --target zh'
+gamescope --backend headless -w 1280 -h 800 -W 1280 -H 800 -- unshare -Urn sh -c 'ip link set lo up && python3 -B work/steamdeck_conversation.py --app-dir . --work work --fixtures work/fixtures --screenshot work/conversation.png'
+```
+
+計時程式依模型回報語言核對預期方向，分開記錄辨識和翻譯耗時。第三個測試在 1280 × 800 獨立 Gamescope 顯示與虛擬麥克風重播本地測句 `english.wav`、`travel-zh-meijia.wav`、`new-travel-yue.wav`、`new-travel-ja.wav`，檢查實際兩列文字、連續換人、語言組外的語音、暫停和收音中換語言。
+
+在第三個指令加上 `--check voice` 可驗證文字預設靜音、四種譯音、播放中接話、關閉開關及簡繁互轉。此測試另需 `voice-mainland.wav`，使用 Tingting 朗讀「车票是七块钱，不是十一块」。測試把獨立喇叭的播放以 −12 dB 回送到測試麥克風，另一路同時送入下一位說話人的聲音。加上 `--check models` 會在實際對話框切換兩個已安裝的翻譯模型，以相同測句驗證譯文、模型服務及效能讀值。35B 的比較在掌機單獨運行，前一個工作階段先關閉。

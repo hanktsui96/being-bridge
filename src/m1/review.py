@@ -24,7 +24,7 @@ OTHER_NUMBERS = {
 COUNTED = re.compile("(" + "|".join(OTHER_NUMBERS) + r")\s*(?=시|명|개|โมง|คน|บาท)")
 NUMBER = r"[+−-]?(?:\d+(?:[.,:/]\d+)*|[.,]\d+)"
 TOKEN = re.compile(NUMBER + r"|[a-z]+(?:'[a-z]+)*|.", re.DOTALL)
-NEGATION = re.compile(r"\b(?:no|not|never|cannot|[a-z]+n't)\b|唔|冇|不[是会會要可得]|没[有法]|沒[有法]|"
+NEGATION = re.compile(r"\b(?:no|not|never|cannot|[a-z]+n't)\b|唔|冇|不|没|沒|勿|莫|(?<!分)[別别](?!人|的|名|處|处)|"
                       r"ありません|ません|ない|않|아니|아닙|없|ไม่")
 
 
@@ -64,6 +64,32 @@ def _prepare(text):
     return "".join(str(unicodedata.decimal(ch)) if ch.isdecimal() else ch for ch in text)
 
 
+def mixed_word(text):
+    """限單一外文片段，兩側是漢字、數字或標點，忽略大小寫與詞內空白。"""
+    folded = "".join(_prepare(text).split())
+    if not re.search(r"[\u3400-\u9fff]", folded):
+        return None
+    return re.fullmatch(r"([^a-z]*)([a-z]{2,})([^a-z]*)", folded)
+
+
+def confirms_name(first, other, candidate):
+    """重聽與複核須獨立辨識到同一外文，且只允許緊鄰它的單個誤聽字消失。"""
+    result = mixed_word(candidate)
+    if not result or result[2] != other[2] or result[3] != first[3]:
+        return False
+    if not other[2].endswith(first[2]) or len(other[2]) < len(first[2]) + 2:
+        return False
+    # 不得刪除中文數字或否定。英文新增內容也不能引入否定或數量詞。
+    removed = first[1][len(result[1]):]
+    if not first[1].startswith(result[1]) or not re.fullmatch(r"[\u3400-\u9fff]?", removed):
+        return False
+    if removed and (removed in "零〇一二兩两三四五六七八九十百千萬万億亿無无未非否" or NEGATION.search(removed)):
+        return False
+    prefix = other[2][:-len(first[2])]
+    blocked = set(EN_NUMBERS) | set(TENS) | {"no", "not", "never", "cannot", "hundred", "thousand", "million"}
+    return not any(word in prefix for word in blocked)
+
+
 def compare_sources(a: str, b: str) -> tuple[str, str]:
     """僅回報明確表記一致或需要覆核，不為其中任一份判定正誤。"""
     a, b = _prepare(a), _prepare(b)
@@ -86,8 +112,15 @@ def compare_sources(a: str, b: str) -> tuple[str, str]:
         except (RuntimeError, ValueError):
             pass  # 字形轉換失敗時保留兩份原文的分歧。
     differences = []
-    if nums_a != nums_b:
+    # 獨立讀出的房號和金額未必帶量詞。保守地提示和保留原文，不猜測數值。
+    han = r"[零〇一二兩两三四五六七八九十百千萬万億亿]{2,}|[零〇一二兩两三四五六七八九十](?=[號号樓楼歲岁塊块])"
+    if nums_a != nums_b or re.findall(han, a) != re.findall(han, b):
         differences.append("數字表記")
     if len(NEGATION.findall(a)) != len(NEGATION.findall(b)):
         differences.append("否定用語")
+    # 混語中常有英文字母的產品名。只提示有差異，不能單憑其中一份改寫定稿。
+    if re.search(r"[\u3400-\u9fff]", a + b):
+        names = r"[a-z][a-z0-9-]{1,}"
+        if "".join(re.findall(names, a)) != "".join(re.findall(names, b)):
+            differences.append("外文專名")
     return "different", "請核對" + ("、".join(differences) if differences else "兩份原文")

@@ -1,0 +1,13 @@
+#!/bin/sh
+# macOS 端：SSH 設定由使用者提供，來源名稱及字幕只作為資料傳送。
+set -eu
+config=${BEING_BRIDGE_DECK_CONFIG:?找不到 Steam Deck 連線設定}
+case "${1:-}" in
+    --list-sources|--overlay|--all-playback) [ "$#" = 1 ] || exit 64 ;;
+    --stream) [ "$#" = 2 ] || exit 64
+        case "$2" in ''|*[!0-9]*) exit 64 ;; esac ;;
+    *) exit 64 ;;
+esac
+exec /usr/bin/ssh -T -F "$config" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o ConnectTimeout=5 -o ServerAliveInterval=4 -o ServerAliveCountMax=2 \
+    being-bridge-deck python3 -B .local/share/being-bridge/deck.py "$@"

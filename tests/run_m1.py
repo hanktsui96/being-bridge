@@ -38,7 +38,26 @@ CASES = [
 ]
 
 
-def timeline(work, soak, regenerate, dense):
+def add_music(pcm, sample_rate):
+    """固定旋律，整段均方根比含停頓的測句低 20 分貝。測試不依賴外部音源。"""
+    notes = (261.63, 329.63, 392., 523.25, 493.88, 392., 329.63, 293.66)
+    phases = [0., 0., 0.]
+    harmonies = [(2 * math.pi * 2 ** (n / 12) / sample_rate, gain)
+                 for n, gain in ((0, .4), (4, .2), (7, .12))]
+    bed = array("d")
+    for i in range(len(pcm)):
+        seconds = i / sample_rate
+        frequency = notes[int(seconds / .45) % len(notes)]
+        value = 0.
+        for k, (step, gain) in enumerate(harmonies):
+            phases[k] += step * frequency
+            value += gain * (math.sin(phases[k]) + .15 * math.sin(2 * phases[k]))
+        bed.append(value * (.7 + .3 * math.cos(2 * math.pi * seconds / .45)))
+    scale = .1 * math.sqrt(sum(x*x for x in pcm) / sum(x*x for x in bed))
+    return array("h", (max(-32768, min(32767, round(a + scale*b))) for a, b in zip(pcm, bed)))
+
+
+def timeline(work, soak, regenerate, dense, music=False):
     fixtures = work / "fixtures"
     fixtures.mkdir(exist_ok=True)
     reference_list = fixtures / "references.json"
@@ -81,6 +100,13 @@ def timeline(work, soak, regenerate, dense):
                 target.writeframes(bytes((SLOT - LEAD) * RATE * 2 - len(pcm)))
         if not soak:
             target.writeframes(bytes(40 * RATE * 2))  # 即使辨識結束較慢，也不重播首句。
+    if music:
+        with wave.open(str(clip), "rb") as src:
+            mixed = add_music(array("h", src.readframes(math.ceil((plan[-1]["end"] + 2) * RATE))), RATE)
+        clip = work / "tmp" / "m1-quick-music.wav"
+        with wave.open(str(clip), "wb") as output:
+            output.setparams((1, 2, RATE, 0, "NONE", "NONE"))
+            output.writeframes(mixed.tobytes() + bytes(40 * RATE * 2))
     return clip, plan
 
 
@@ -151,7 +177,16 @@ def review_cues(case, segments):
         cues["nine"] = numeral("九|0*9")
     if case == "cantonese":
         cues["阿明"] = "阿明"
-    return [label for label, pattern in cues.items() if not re.search(pattern, translated, re.IGNORECASE)]
+    missing = [label for label, pattern in cues.items() if not re.search(pattern, translated, re.IGNORECASE)]
+    if not missing and case != "mixed":
+        # 只驗這批已知例句，允許先否定再更正的說法。
+        positive = cues["seven"]
+        negative = cues["eleven" if case == "english" else "nine"]
+        negation = "(?:" + cues["negation"] + ")"
+        if not (re.search(positive + ".*?" + negation + ".*?" + negative, translated) or
+                re.search(negation + ".*?" + negative + ".*?" + positive, translated)):
+            missing.append("number_polarity")
+    return missing
 
 
 def experiment(work, soak, asr, seconds, clip, plan, record, verify):
@@ -295,7 +330,7 @@ def experiment(work, soak, asr, seconds, clip, plan, record, verify):
         record("result", result)
         print(json.dumps(result, ensure_ascii=False), flush=True)
         errors = sum(summary.get(k, 0) for k in ("dropped", "asr_errors", "translation_errors", "review_errors"))
-        return int(bool(code or missing or unassigned or duplicate or errors or wall < seconds - 1))
+        return int(bool(code or missing or unassigned or duplicate or errors or cue_misses or wall < seconds - 1))
     finally:
         if player.poll() is None:
             try:
@@ -320,11 +355,14 @@ def main():
     ap.add_argument("--regenerate", action="store_true", help="使用已安裝的 say 聲音重建七句 WAV")
     ap.add_argument("--asr", choices=("auto", "qwen", "whisper"), default="qwen", help="主辨識後端")
     ap.add_argument("--dense", action="store_true", help="只用於 --quick；句間可聞靜音約 0.9 秒")
+    ap.add_argument("--music", action="store_true", help="短測在語音下混入低 20 分貝的合成配樂")
     ap.add_argument("--no-verify", action="store_true", help="短測也關閉第二模型複核；長測預設關閉")
     ap.add_argument("--report", action="store_true", help="在被 Git 忽略的 reports/ 保存本輪合成音字幕及量測事件")
     args = ap.parse_args()
     if args.regenerate and not args.prepare:
         ap.error("--regenerate 請搭配 --prepare")
+    if args.music and not (args.quick and args.dense):
+        ap.error("--music 請搭配 --quick --dense")
     if args.dense and not args.quick:
         ap.error("--dense 請搭配 --quick")
     try:
@@ -338,7 +376,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with (work / "tmp" / "m1-fixture-build.lock").open("a") as fixture_lock:
             fcntl.flock(fixture_lock, fcntl.LOCK_EX)
-            clip, plan = timeline(work, args.soak, args.regenerate, args.dense)
+            clip, plan = timeline(work, args.soak, args.regenerate, args.dense, args.music)
         if args.prepare:
             print(f"fixtures={len(plan)} timeline={clip}")
             return 0
@@ -357,7 +395,7 @@ def main():
             if args.dense:
                 seconds = math.ceil(plan[-1]["end"]) + 8
             verify = args.quick and not args.no_verify
-            record("conditions", dict(mode=mode, asr=args.asr, dense=args.dense, seconds=seconds,
+            record("conditions", dict(mode=mode, asr=args.asr, dense=args.dense, music=args.music, seconds=seconds,
                                       slot_s=None if args.dense else SLOT, source_gain=0.2,
                                       verified=verify, fixtures=plan, start=datetime.now().astimezone().isoformat()))
             try:

@@ -1,0 +1,43 @@
+#travel { background: #101b1b; color: #f1f4ed; font-family: "Noto Sans CJK TC", "Noto Sans", sans-serif; }
+#travel label { color: #f1f4ed; }
+#travel .brand { color: #a9c3ba; font-family: "Noto Sans", sans-serif; font-size: 14px; font-weight: 600; letter-spacing: 1.1px; }
+#travel .title { font-size: 28px; font-weight: 700; }
+#travel .mark { color: #19352d; background: #b7eece; border-radius: 15px; }
+#travel .panel { background: #1a2828; border: 1px solid #344744; border-radius: 20px; }
+#travel .source-row { background: #1a2828; border-radius: 19px 19px 0 0; }
+#travel .target-row { background: #20342e; border-radius: 0 0 19px 19px; border-top: 1px solid #3a5047; }
+#travel .role { color: #cbd6d2; font-size: 16px; font-weight: 600; }
+#travel .target-row .role { color: #b7eece; }
+#travel .tag { color: #9eafa9; font-size: 15px; }
+#travel .target-row .tag { color: #a9cbbb; }
+#travel .target-row .words { color: #dbf8df; }
+#travel .words.empty { color: #90a49c; }
+#travel .row-rule { background: #758d85; border-radius: 2px; }
+#travel .target-row .row-rule { background: #ace8c6; }
+#travel .arrow { color: #90b4a5; font-size: 22px; }
+#travel button, #travel combobox button {
+    background-image: none; background-color: #223230; color: #e1ece7;
+    border: 1px solid #3b514c; border-radius: 12px; box-shadow: none; text-shadow: none;
+    padding: 6px 15px; min-height: 33px; font-size: 16px; font-weight: 600;
+}
+#travel button:hover, #travel combobox button:hover { background-color: #30443d; }
+#travel button:focus, #travel combobox button:focus { outline: 2px solid #b7eece; outline-offset: -3px; }
+#travel .utility { padding: 5px; min-width: 35px; }
+#travel combobox button { padding: 4px 16px; min-height: 40px; }
+#travel combobox arrow { min-width: 13px; min-height: 13px; color: #a6c1b4; }
+#travel .primary { background-color: #b7eece; border-color: #b7eece; color: #143629; padding: 7px 23px; }
+#travel .primary label { color: #143629; }
+#travel .primary:hover { background-color: #c5f8da; }
+#travel .primary:focus { outline-color: #386851; }
+#travel .replay:disabled { background-color: transparent; border-color: transparent; color: #869b92; }
+#travel .replay:disabled label { color: #869b92; }
+#travel .state { color: #c4d7cc; font-size: 16px; }
+#travel .lamp { color: #94a79c; font-size: 16px; }
+#travel .lamp.live { color: #92ecb7; }
+#travel .lamp.notice { color: #f0c48d; }
+#travel scrolledwindow, #travel viewport { background: transparent; border: none; }
+
+#travel .metrics { color: #adc4b9; font: 14px "Noto Sans Mono", monospace; }
+#travel .model-picker { min-height: 30px; padding: 4px 10px; font-size: 14px; }
+#travel switch { min-width: 56px; min-height: 30px; border-radius: 18px; }
+#travel switch:checked { background-color: #64aa8b; }

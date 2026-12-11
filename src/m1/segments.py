@@ -37,12 +37,42 @@ class Segmenter:
         self.power = []
         self.clock = self.number = self.voiced = self.last_voice = 0
         self.next_draft = 0
+        self.background = deque(maxlen=25)
+        self.threshold = VOICE_POWER
+
+    def adapt_threshold(self, power):
+        """從半秒低且平穩的背景估算停頓門檻。保留原始樣本，不對聲音做增益。"""
+        self.background.append(power)
+        if len(self.background) < self.background.maxlen or self.clock % 5:
+            return
+        levels = sorted(self.background)
+        if levels[-3] <= VOICE_POWER:
+            self.threshold = VOICE_POWER
+            return
+        # 限制可學習的底音和起伏，避免以說話時的高能量抬高門檻。
+        if levels[-3] > 320 ** 2 or levels[-3] > 9 * levels[2]:
+            return
+        threshold = max(VOICE_POWER, 1.28 ** 2 * levels[-3])
+        if self.frames and threshold > self.threshold:
+            # 背景可能在一句話之後才出現，回看剛才的停頓，避免多等半秒。
+            n = len(self.power)
+            last = next((i + 1 for i in range(n - 1, -1, -1) if self.power[i] > threshold), 0)
+            if last:
+                self.last_voice = self.start + last
+            elif n < 35:  # 只允許撤掉尚未發出過草稿的前導底音。
+                self.history.extend(zip(self.frames, self.power))
+                self.frames.clear()
+                self.power.clear()
+            else:
+                return
+        self.threshold = threshold
 
     def push(self, frame):
         self.clock += 1
         values = array("h", frame)
         power = sum(x * x for x in values) / len(values)
-        voiced = power > VOICE_POWER
+        self.adapt_threshold(power)
+        voiced = power > self.threshold
         if not self.frames:
             if not voiced:
                 self.history.append((frame, power))
@@ -78,7 +108,7 @@ class Segmenter:
         n = len(self.power)
         typical_loud = sorted(self.power)[n * 4 // 5]
         # 相對於第 80 百分位 RMS 至少低約 18 dB，持續 200 ms 才提早切分。
-        quiet_power = max(VOICE_POWER, typical_loud * 0.12 ** 2)
+        quiet_power = max(self.threshold, typical_loud * 0.12 ** 2)
         if max(self.power[-10:]) <= quiet_power:
             return n - 5
         if n < MAX_FRAMES:
@@ -94,7 +124,7 @@ class Segmenter:
     def split_at(self, cut):
         """前段取到切點，已收到的後段幀留給下一個 ID，交界不補音、不重疊。"""
         last_voice = next((i + 1 for i in range(cut - 1, -1, -1)
-                           if self.power[i] > VOICE_POWER), 0)
+                           if self.power[i] > self.threshold), 0)
         item = Utterance(self.number, self.start * .02, (self.start + last_voice) * .02,
                          b"".join(self.frames[:cut]), False)
         self.start += cut
@@ -103,14 +133,15 @@ class Segmenter:
         if self.frames:
             self.number += 1
             self.next_draft = FIRST_DRAFT_FRAMES
-            self.voiced = sum(p > VOICE_POWER for p in self.power)
+            self.voiced = sum(p > self.threshold for p in self.power)
             self.last_voice = next((self.clock - i for i, p in enumerate(reversed(self.power))
-                                    if p > VOICE_POWER), self.start)
+                                    if p > self.threshold), self.start)
         return item
 
     def snapshot(self, draft):
-        # 句尾保留最多 120 ms 安靜音訊；延遲起點是最後有聲時間。
-        end = self.last_voice - self.start + 6
+        # 有配樂時多保留低聲量的尾音，避免較高的停頓門檻切掉字尾。
+        padding = 15 if self.threshold > VOICE_POWER else 6
+        end = self.last_voice - self.start + padding
         return Utterance(self.number, self.start * .02, self.last_voice * .02,
                          b"".join(self.frames[:end]), draft)
 

@@ -1,7 +1,7 @@
 // AppKit 浮動字幕視窗。腳本與探針的絕對路徑由啟動器傳入。
 #import <Cocoa/Cocoa.h>
 #import "DesktopCaptions.h"
-#include <limits.h>
+#import "DeckDisplay.h"
 
 static NSString *stringField(NSDictionary *object, NSString *key) {
     return [object[key] isKindOfClass:NSString.class] ? object[key] : @"";
@@ -36,13 +36,17 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
 }
 
 @interface CaptionOverlay : NSObject <NSApplicationDelegate, NSWindowDelegate> {
-    NSString *pythonPath, *scriptPath, *probePath;
+    NSString *pythonPath, *scriptPath, *probePath, *deckConnector;
+    NSPopUpButton *device, *scope;
+    DeckDisplay *deckDisplay;
+    NSUInteger sourceRequest;
     NSPanel *panel;
     NSComboBox *sources;
     NSDictionary<NSString *, NSNumber *> *sourcePIDs;
     NSPopUpButton *language, *recognizer;
     NSButton *refresh, *toggle, *pause, *verify, *showSource, *muteSource;
     NSButton *desktopSwitch, *moveDesktop, *keepPrevious;
+    NSSegmentedControl *desktopMode;
     DesktopCaptions *desktop;
     NSString *currentCue;
     unsigned long long newestCue;
@@ -62,6 +66,8 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     NSScrollView *scroll;
     NSTextView *transcript;
     NSTextField *status;
+    NSButton *namesButton, *health;
+    NSPopUpButton *presets;
     NSTask *worker;
     NSMutableArray<NSString *> *order;
     NSMutableDictionary<NSString *, NSMutableDictionary *> *captions;
@@ -102,20 +108,21 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     [edit.submenu addItemWithTitle:@"貼上" action:@selector(paste:) keyEquivalent:@"v"];
     [edit.submenu addItemWithTitle:@"全選" action:@selector(selectAll:) keyEquivalent:@"a"];
     NSApp.mainMenu = bar;
-    panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 800, 335)
+    panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 840, 360)
                                       styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                  NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable)
                                         backing:NSBackingStoreBuffered defer:NO];
-    panel.title = @"Being Bridge · 即時字幕";
+    NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    panel.title = version.length ? [NSString stringWithFormat:@"Being Bridge %@ · 即時字幕", version]
+                                 : @"Being Bridge · 即時字幕";
     panel.level = NSFloatingWindowLevel;
     panel.hidesOnDeactivate = NO;
     panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
-    panel.minSize = NSMakeSize(650, 245);
+    panel.minSize = NSMakeSize(760, 270);
     panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     panel.delegate = self;
     sources = [NSComboBox new];
-    sources.placeholderString = @"選擇播放中的程式，或輸入 PID";
-    sources.toolTip = @"只擷取選定的程序。PID 是程序識別碼。";
+    sources.toolTip = @"只擷取清單中選定的播放來源。";
     sources.completes = YES;
     sources.numberOfVisibleItems = 12;
     [sources setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -125,7 +132,25 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     pause.enabled = NO;
     pause.toolTip = @"暫停收音並留住已收到的字幕，繼續後從當下收音。";
     toggle.bezelColor = NSColor.controlAccentColor;
-    NSStackView *top = row(@[[NSTextField labelWithString:@"來源"], sources, refresh, pause, toggle]);
+    NSString *config = NSProcessInfo.processInfo.environment[@"BEING_BRIDGE_DECK_CONFIG"];
+    deckConnector = [NSBundle.mainBundle pathForResource:@"deck-connect" ofType:nil];
+    if (config.length && deckConnector && [NSFileManager.defaultManager isReadableFileAtPath:config]) {
+        device = [NSPopUpButton new];
+        [device addItemsWithTitles:@[@"這台 Mac", @"Steam Deck"]];
+        device.toolTip = @"選擇播放裝置。Deck 的聲音經區網傳到這台 Mac 翻譯。";
+        device.target = self;
+        device.action = @selector(changeDevice:);
+        deckDisplay = [DeckDisplay new];
+    }
+    NSMutableArray *sourceControls = [NSMutableArray array];
+    if (device) [sourceControls addObject:device];
+    scope = [NSPopUpButton new];
+    [scope addItemsWithTitles:@[@"全機聲音", @"單一程式"]];
+    scope.toolTip = @"全機包含同時播放的其他聲音。單一程式可只聽指定播放器。";
+    scope.target = self;
+    scope.action = @selector(changeScope:);
+    [sourceControls addObjectsFromArray:@[scope, sources, refresh, [NSView new], pause, toggle]];
+    NSStackView *top = row(sourceControls);
 
     language = [NSPopUpButton new];
     for (NSArray *option in @[@[@"自動辨識", @"auto"], @[@"英語", @"en"], @[@"粵語", @"yue"],
@@ -140,11 +165,12 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     recognizer.action = @selector(updateLanguages:);
     recognizer.toolTip = @"本機語音辨識模型";
     verify = [NSButton checkboxWithTitle:@"雙模型複核" target:nil action:NULL];
-    verify.toolTip = @"先顯示主模型字幕，再與另一個模型的原文比對。";
+    verify.toolTip = @"比對兩份辨識，數字、否定和專名有差異時在桌面提示。";
+    verify.state = NSControlStateValueOn;
     showSource = [NSButton checkboxWithTitle:@"顯示原文" target:self action:@selector(redraw:)];
     showSource.state = NSControlStateValueOn;
     muteSource = [NSButton checkboxWithTitle:@"靜音原聲" target:nil action:NULL];
-    muteSource.toolTip = @"擷取期間抑制所選程序的原聲輸出，字幕繼續更新。";
+    muteSource.toolTip = @"開啟時，擷取期間會靜音 Mac 的播放聲音，字幕繼續更新。";
     keepPrevious = [NSButton checkboxWithTitle:@"保留上句" target:self action:@selector(changeReadingMode:)];
     keepPrevious.state = ![NSUserDefaults.standardUserDefaults boolForKey:@"DesktopCurrentOnly"];
     keepPrevious.toolTip = @"桌面字幕上方保留前句中文，下方繼續顯示當句。";
@@ -165,7 +191,7 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     transcript.autoresizingMask = NSViewWidthSizable;
     transcript.textContainerInset = NSMakeSize(3, 5);
     scroll.documentView = transcript;
-    status = [NSTextField labelWithString:@"請選擇播放來源"];
+    status = [NSTextField labelWithString:@""];
     status.lineBreakMode = NSLineBreakByTruncatingTail;
     status.textColor = NSColor.secondaryLabelColor;
     [status setContentCompressionResistancePriority:200 forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -178,16 +204,30 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     small.tag = -1; large.tag = 1;
     desktop = [DesktopCaptions new];
     desktopSwitch = [NSButton checkboxWithTitle:@"桌面字幕" target:self action:@selector(toggleDesktop:)];
-    desktopSwitch.toolTip = @"在影片上方顯示透明字幕。播放、暫停和進度列仍可直接點擊。";
+    desktopSwitch.toolTip = @"在其他視窗上方顯示字幕。";
+    desktopMode = [NSSegmentedControl segmentedControlWithLabels:@[@"滑鼠穿透", @"透明字幕框"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeDesktopMode:)];
+    desktopMode.accessibilityLabel = @"桌面字幕模式";
+    [desktopMode setToolTip:@"直接點擊字幕下方的影片。" forSegment:0];
+    [desktopMode setToolTip:@"拖曳框內移動，拉右下角可連同文字一起縮放。" forSegment:1];
     moveDesktop = button(@"調整位置", self, @selector(moveDesktop:));
-    moveDesktop.enabled = NO;
+    [self updateDesktopControls];
     __weak NSButton *moveButton = moveDesktop;
     desktop.didPosition = ^{ moveButton.title = @"調整位置"; };
-    NSStackView *bottom = row(@[status, desktopSwitch, moveDesktop, variants, small, large, button(@"清除", self, @selector(clear:))]);
-    [status setContentHuggingPriority:200 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSView *spacer = [NSView new];
+    namesButton = button(@"專名詞庫…", self, @selector(editNames:));
+    namesButton.toolTip = @"人名與品牌只在本機保存，供 Qwen 辨識參考。";
+    health = button(@"檢查環境", self, @selector(checkEnvironment:));
+    presets = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:YES];
+    [presets addItemsWithTitles:@[@"字幕樣式", @"電影 · 中文雙句", @"遊戲 · 精簡單句", @"會議 · 雙語對照"]];
+    presets.target = self;
+    presets.action = @selector(applyPreset:);
+    NSStackView *info = row(@[status, [NSView new], health, namesButton, presets]);
+    NSStackView *bottom = row(@[desktopSwitch, desktopMode, moveDesktop, spacer, variants, small, large,
+                                button(@"清除", self, @selector(clear:))]);
 
     NSView *content = panel.contentView;
-    for (NSView *view in @[top, options, scroll, bottom]) {
+    for (NSView *view in @[top, options, scroll, info, bottom]) {
         view.translatesAutoresizingMaskIntoConstraints = NO;
         [content addSubview:view];
         [view.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:14].active = YES;
@@ -198,14 +238,104 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
         [sources.widthAnchor constraintGreaterThanOrEqualToConstant:180],
         [options.topAnchor constraintEqualToAnchor:top.bottomAnchor constant:6],
         [scroll.topAnchor constraintEqualToAnchor:options.bottomAnchor constant:8],
-        [bottom.topAnchor constraintEqualToAnchor:scroll.bottomAnchor constant:8],
+        [info.topAnchor constraintEqualToAnchor:scroll.bottomAnchor constant:4],
+        [bottom.topAnchor constraintEqualToAnchor:info.bottomAnchor constant:4],
         [bottom.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-10],
     ]];
+    [self changeScope:nil];
     [panel center];
     [panel makeKeyAndOrderFront:nil];
     [NSApp activate];
-    [self refreshSources:nil];
     [self loadLanguageCodes];
+    [self checkEnvironment:nil];
+}
+
+- (void)checkEnvironment:(id)sender {
+    health.enabled = NO;
+    health.title = @"檢查中…";
+    BOOL showReport = sender != nil;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSTask *check = [NSTask new];
+        check.executableURL = [NSURL fileURLWithPath:self->pythonPath];
+        NSString *script = [self->scriptPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"preflight.py"];
+        check.arguments = @[@"-B", script];
+        NSPipe *pipe = [NSPipe pipe];
+        check.standardOutput = pipe;
+        check.standardError = NSFileHandle.fileHandleWithNullDevice;
+        NSDictionary *report = nil;
+        if ([check launchAndReturnError:nil]) {
+            NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
+            [check waitUntilExit];
+            if (!check.terminationStatus && data.length)
+                report = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        }
+        NSArray *details = report[@"details"] ?: @[@"請確認工作碟、本機 Python 和模型環境。"];
+        NSString *body = [[details componentsJoinedByString:@"\n"] stringByAppendingString:
+            @"\n\n只檢查檔案與本機服務。按「開始」時才會嘗試擷取和確認系統授權。"];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->health.title = [report[@"ok"] boolValue] ? @"環境已就緒" : @"檢查環境 ⚠";
+            self->health.toolTip = body;
+            self->health.enabled = YES;
+            if (!showReport || self->quitting) return;
+            NSAlert *alert = [NSAlert new];
+            alert.messageText = @"本機環境檢查";
+            alert.informativeText = body;
+            [alert addButtonWithTitle:@"完成"];
+            [alert addButtonWithTitle:@"重新檢查"];
+            [alert beginSheetModalForWindow:self->panel completionHandler:^(NSModalResponse result) {
+                if (result == NSAlertSecondButtonReturn) [self checkEnvironment:self->health];
+            }];
+        });
+    });
+}
+
+- (void)editNames:(id)sender {
+    (void)sender;
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"專名詞庫";
+    alert.informativeText = @"用逗號分隔人名、產品或品牌，最多 32 個，每個 48 字以內。只儲存在這台 Mac，供 Qwen 辨識參考。清空後儲存即可移除。";
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 425, 26)];
+    field.placeholderString = @"例如　Zoom、OpenAI、Steam Deck";
+    field.stringValue = [NSUserDefaults.standardUserDefaults stringForKey:@"CaptionVocabulary"] ?: @"";
+    field.usesSingleLineMode = YES;
+    alert.accessoryView = field;
+    [alert addButtonWithTitle:@"儲存"];
+    [alert addButtonWithTitle:@"取消"];
+    alert.window.initialFirstResponder = field;
+    [alert beginSheetModalForWindow:panel completionHandler:^(NSModalResponse result) {
+        if (result != NSAlertFirstButtonReturn) return;
+        NSMutableOrderedSet *names = [NSMutableOrderedSet new];
+        NSCharacterSet *separators = [NSCharacterSet characterSetWithCharactersInString:@",，、;；\r\n"];
+        for (NSString *item in [field.stringValue componentsSeparatedByCharactersInSet:separators]) {
+            NSString *name = [item stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (!name.length) continue;
+            if (name.length > 48 || [name rangeOfCharacterFromSet:
+                    [NSCharacterSet characterSetWithCharactersInString:@"<>|"]].location != NSNotFound) {
+                self->status.stringValue = @"未儲存，請將每個詞縮至 48 字以內，並移除 < > | 符號。";
+                return;
+            }
+            [names addObject:name];
+        }
+        if (names.count > 32) {
+            self->status.stringValue = @"未儲存，專名最多 32 個。";
+            return;
+        }
+        if (names.count)
+            [NSUserDefaults.standardUserDefaults setObject:[names.array componentsJoinedByString:@"，"] forKey:@"CaptionVocabulary"];
+        else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"CaptionVocabulary"];
+        self->status.stringValue = names.count ? [NSString stringWithFormat:@"已儲存 %lu 個專名，下次開始時生效。",
+            (unsigned long)names.count] : @"已清空專名詞庫";
+    }];
+}
+
+- (void)applyPreset:(NSPopUpButton *)sender {
+    NSInteger style = sender.indexOfSelectedItem;
+    if (style < 1 || style > 3) return;
+    showSource.state = style == 3 ? NSControlStateValueOn : NSControlStateValueOff;
+    keepPrevious.state = style == 2 ? NSControlStateValueOff : NSControlStateValueOn;
+    fontSize = style == 1 ? 27 : (style == 2 ? 21 : 23);
+    [self changeReadingMode:sender];
+    [self redraw:sender];
 }
 
 - (void)loadLanguageCodes {
@@ -245,15 +375,55 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     }
 }
 
+- (BOOL)usingDeck { return device && device.indexOfSelectedItem == 1; }
+- (BOOL)singleSource { return scope.indexOfSelectedItem == 1; }
+
+- (void)changeScope:(id)sender {
+    (void)sender;
+    ++sourceRequest;
+    refreshing = NO;
+    sourcePIDs = @{};
+    sources.stringValue = @"";
+    [sources removeAllItems];
+    BOOL remote = [self usingDeck];
+    BOOL selectSource = [self singleSource];
+    sources.placeholderString = remote ? @"選擇 Deck 上播放中的程式" : @"選擇 Mac 上播放中的程式";
+    muteSource.toolTip = selectSource ? @"僅將選定程式的原聲靜音。" : @"擷取期間靜音 Mac 上所有播放程式。";
+    refresh.enabled = !worker;
+    sources.hidden = refresh.hidden = !selectSource;
+    if (selectSource) [self refreshSources:nil];
+    else status.stringValue = remote ? @"Deck 全機播放聲音，按「開始」擷取" : @"按「開始」擷取 Mac 的播放聲音";
+}
+
+- (void)changeDevice:(id)sender {
+    (void)sender;
+    [deckDisplay close];
+    [desktop hide];
+    [self clear:nil];
+    BOOL remote = [self usingDeck];
+    muteSource.enabled = !remote;
+    muteSource.hidden = remote;
+    desktopSwitch.title = remote ? @"Deck 字幕" : @"桌面字幕";
+    desktopSwitch.state = remote ? NSControlStateValueOn : NSControlStateValueOff;
+    [self toggleDesktop:nil];
+    [scope selectItemAtIndex:0];
+    [self changeScope:nil];
+}
+
 - (void)refreshSources:(id)sender {
     (void)sender;
-    if (refreshing) return;
+    if (![self singleSource] || refreshing || worker) return;
+    BOOL remote = [self usingDeck];
+    NSString *connector = remote ? deckConnector : probePath;
     refreshing = YES;
     refresh.enabled = NO;
+    NSUInteger request = ++sourceRequest;
+    status.stringValue = remote ? @"正在取得 Deck 的播放來源" : @"正在取得 Mac 的播放來源";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSTask *list = [NSTask new];
-        list.executableURL = [NSURL fileURLWithPath:self->probePath];
+        list.executableURL = [NSURL fileURLWithPath:connector];
         list.arguments = @[@"--list-sources"];
+        list.standardInput = NSFileHandle.fileHandleWithNullDevice;
         NSPipe *pipe = [NSPipe pipe];
         list.standardOutput = pipe;
         NSArray *items = nil;
@@ -272,6 +442,7 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (request != self->sourceRequest) return;
             NSString *was = self->sources.stringValue;
             [self->sources removeAllItems];
             self->sourcePIDs = pids;
@@ -279,21 +450,18 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
             self->sources.stringValue = was;
             self->refreshing = NO;
             self->refresh.enabled = self->worker == nil;
-            if (!self->worker && !pids.count) self->status.stringValue = @"未列出播放來源，可直接輸入 PID";
+            if (!self->worker) self->status.stringValue = !items ?
+                (remote ? @"連不上 Deck，請確認已喚醒且在同一區網" : @"無法取得 Mac 播放來源，請重新整理") :
+                (pids.count ? @"選擇播放來源，再按「開始」" : @"請先播放有聲內容，再更新來源");
         });
     });
 }
 
-- (NSNumber *)selectedPID {
-    NSString *entry = [sources.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (sourcePIDs[entry]) return sourcePIDs[entry];
-    if ([entry rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location != NSNotFound) return nil;
-    long long number = entry.longLongValue;
-    return number > 0 && number <= INT_MAX ? @(number) : nil;
-}
-
 - (void)lockControls:(BOOL)locked {
-    sources.enabled = language.enabled = recognizer.enabled = verify.enabled = muteSource.enabled = !locked;
+    sources.enabled = language.enabled = recognizer.enabled = verify.enabled = !locked;
+    device.enabled = !locked;
+    scope.enabled = namesButton.enabled = !locked;
+    muteSource.enabled = !locked && ![self usingDeck];
     refresh.enabled = !locked && !refreshing;
     toggle.title = locked ? @"停止" : @"開始";
     toggle.enabled = YES;
@@ -338,15 +506,27 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
 }
 
 - (void)startWorker:(BOOL)resume {
-    NSNumber *pid = [self selectedPID];
-    if (!pid) { status.stringValue = @"請選擇播放來源或輸入有效 PID"; return; }
+    BOOL remote = [self usingDeck], single = [self singleSource];
+    NSString *entry = [sources.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSNumber *pid = sourcePIDs[entry];
+    if (single && !pid) {
+        status.stringValue = @"請更新並選擇播放來源";
+        return;
+    }
     NSTask *task = [NSTask new];
     task.executableURL = [NSURL fileURLWithPath:pythonPath];
-    NSMutableArray *args = [@[@"-B", scriptPath, @"--pid", pid.stringValue, @"--json",
+    NSMutableArray *args = [@[@"-B", scriptPath, @"--json",
+                              @"--probe", remote ? deckConnector : probePath,
                               @"--language", language.selectedItem.representedObject,
                               @"--asr", recognizer.selectedItem.representedObject] mutableCopy];
+    if (single) [args addObjectsFromArray:@[@"--pid", pid.stringValue]];
+    else [args addObject:remote ? @"--all-playback" : @"--system-audio"];
+    NSString *names = [NSUserDefaults.standardUserDefaults stringForKey:@"CaptionVocabulary"];
+    NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
+    environment[@"BEING_BRIDGE_VOCABULARY"] = names ?: @"";
+    task.environment = environment;
     if (verify.state == NSControlStateValueOn) [args addObject:@"--verify"];
-    if (muteSource.state == NSControlStateValueOn) [args addObject:@"--mute-source"];
+    if (!remote && muteSource.state == NSControlStateValueOn) [args addObject:@"--mute-source"];
     task.arguments = args;
     NSPipe *pipe = [NSPipe pipe];
     task.standardOutput = pipe;
@@ -447,8 +627,17 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
         ([phase isEqual:@"draft"] && previous && ![previous isEqual:@"draft"]) ||
         (([phase isEqual:@"original"] || [phase isEqual:@"translating"]) &&
          ([previous isEqual:@"final"] || [previous isEqual:@"translation_error"]))) return;
-    if ([phase isEqual:@"translation_error"] || [phase isEqual:@"translation_skipped"])
+    // 來源改口後，舊暫譯（尤其數字和否定）不能再與新原文同時顯示。
+    NSString *incoming = stringField(event, @"source");
+    NSString *prior = stringField(entry, @"source");
+    if (![phase isEqual:@"review"] && incoming.length && prior.length && ![incoming isEqual:prior] &&
+        (stringField(entry, @"traditional").length || stringField(entry, @"simplified").length)) {
         [entry removeObjectsForKeys:@[@"traditional", @"simplified"]];
+        entry[@"revising"] = @YES;
+    }
+    if ([phase isEqual:@"translation_error"] || [phase isEqual:@"translation_skipped"]) {
+        [entry removeObjectsForKeys:@[@"traditional", @"simplified", @"revising"]];
+    }
     if (![phase isEqual:@"review"]) entry[@"phase"] = phase;
     NSArray *fields = [phase isEqual:@"review"] ? @[@"alternate", @"review"] : @[@"source", @"language", @"recognizer"];
     for (NSString *field in fields) {
@@ -457,10 +646,11 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     for (NSString *field in @[@"traditional", @"simplified"]) {
         NSString *next = event[field];
         if (![next isKindOfClass:NSString.class]) continue;
-        // 重譯可能從幾個字重新串流。保留同一句舊暫譯，直到新譯能接上或完整取代。
+        // 同一份原文的串流重送時，避免退回只有幾個字的前綴。
         NSString *shown = stringField(entry, field);
         if ([event[@"partial"] boolValue] && shown.length && ![next hasPrefix:shown]) continue;
         entry[field] = next;
+        if (next.length) [entry removeObjectForKey:@"revising"];
     }
     if ([event[@"message"] isKindOfClass:NSString.class])
         entry[[phase isEqual:@"review"] ? @"reviewMessage" : @"message"] = event[@"message"];
@@ -477,6 +667,8 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
         else [self queueCompletedCue:uid];
         [self advanceReading];
         if (!currentCue) [self armExpiry];
+    } else if ([uid isEqual:currentCue] || [uid isEqual:readingCue] || [uid isEqual:previousCandidate]) {
+        [self updateDesktop];
     }
     [self updateHistory:uid];
 }
@@ -512,7 +704,9 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
         if ([line needsFrameAt:now]) pending = YES;
     }
     if (changed) [self updateHistory:currentCue];
-    if (desktopSwitch.state == NSControlStateValueOn) desktop.panel.contentView.needsDisplay = YES;
+    if ([self usingDeck]) {
+        if (changed) [self updateDesktop];
+    } else if (desktopSwitch.state == NSControlStateValueOn) desktop.panel.contentView.needsDisplay = YES;
     if (!pending) { [timer invalidate]; animation = nil; [self armExpiry]; }
 }
 
@@ -628,17 +822,70 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
             [prior addObject:line];
         }
     }
-    [desktop displayLines:visible previous:prior showOriginal:original size:fontSize];
+    if ([self usingDeck]) {
+        [deckDisplay present:@{@"current":[visible valueForKey:@"visibleText"], @"previous":[prior valueForKey:@"visibleText"],
+                               @"original":@(original), @"size":@(fontSize)}];
+    } else {
+        NSDictionary *current = live && currentCue ? captions[currentCue] : nil;
+        NSString *notice = [self noticeForEntry:current];
+        NSString *previous = readingCue ?: previousCandidate;
+        if (!notice.length && previous && prior.count && !desktopExpired) {
+            NSString *hint = [self noticeForEntry:captions[previous]];
+            if (hint.length) notice = [@"上句 · " stringByAppendingString:hint];
+        }
+        desktop.notice = notice;
+        [desktop displayLines:visible previous:prior showOriginal:original size:fontSize];
+    }
+}
+
+- (NSString *)noticeForEntry:(NSDictionary *)item {
+    if ([item[@"revising"] boolValue]) return @"暫譯修訂中";
+    if (sourceFallback(item)) return @"翻譯暫不可用 · 顯示原文";
+    if (![item[@"review"] isEqual:@"different"]) return @"";
+    NSString *message = stringField(item, @"reviewMessage");
+    if ([message isEqual:@"請核對兩份原文"]) return @"複核有差異";
+    return message;
+}
+
+- (void)updateDesktopControls {
+    BOOL remote = [self usingDeck];
+    BOOL on = desktopSwitch.state == NSControlStateValueOn;
+    desktopMode.selectedSegment = desktop.framed ? 1 : 0;
+    desktopMode.hidden = remote;
+    desktopMode.enabled = on && !remote;
+    moveDesktop.hidden = remote || desktop.framed;
+    moveDesktop.enabled = on && !moveDesktop.hidden;
+    moveDesktop.title = desktop.positioning ? @"固定位置" : @"調整位置";
+}
+
+- (void)changeDesktopMode:(id)sender {
+    (void)sender;
+    if ([self usingDeck]) return;
+    desktop.framed = desktopMode.selectedSegment == 1;
+    [self updateDesktopControls];
 }
 
 - (void)toggleDesktop:(id)sender {
     (void)sender;
     BOOL on = desktopSwitch.state == NSControlStateValueOn;
-    moveDesktop.enabled = on;
-    moveDesktop.title = @"調整位置";
+    [self updateDesktopControls];
+    if ([self usingDeck]) {
+        panel.hidesOnDeactivate = NO;
+        if (!on) { [deckDisplay close]; [self resetReading]; return; }
+        __weak CaptionOverlay *weakSelf = self;
+        void (^failure)(void) = ^{
+            CaptionOverlay *app = weakSelf;
+            if (!app) return;
+            app->desktopSwitch.state = NSControlStateValueOff;
+            app->status.stringValue = @"Deck 字幕視窗已斷線，重新勾選可再連接";
+        };
+        if ([deckDisplay openConnector:deckConnector disconnected:failure]) [self updateDesktop];
+        else failure();
+        return;
+    }
     panel.hidesOnDeactivate = on;
     if (on) { [self updateDesktop]; [desktop showOnScreen:panel.screen]; }
-    else { [self resetReading]; [desktop hide]; }
+    else { [self resetReading]; [desktop hide]; [self updateDesktopControls]; }
 }
 
 - (void)moveDesktop:(id)sender {
@@ -688,6 +935,7 @@ static void appendLine(NSMutableAttributedString *text, NSString *line, CGFloat 
     if (mode != 1) appendLine(display, field(@"traditional"), fontSize, ink, NSFontWeightMedium);
     if (mode != 0) appendLine(display, field(@"simplified"), fontSize, ink, NSFontWeightMedium);
     NSString *note = provisional || [phase isEqual:@"translating"] ? @"暫譯" : (draft ? @"暫定" : @"");
+    if ([item[@"revising"] boolValue]) note = @"暫譯修訂中";
     if ([phase isEqual:@"translation_error"]) note = @"翻譯失敗，已保留原文";
     if ([phase isEqual:@"translation_skipped"] && !stringField(item, @"message").length) note = @"未翻譯，已保留原文";
     appendLine(display, (active && !note.length) ? @" " : note, MAX(12, fontSize * 0.62), NSColor.systemOrangeColor, NSFontWeightRegular);
@@ -818,6 +1066,7 @@ static void appendLine(NSMutableAttributedString *text, NSString *line, CGFloat 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
     (void)app;
     quitting = YES;
+    [deckDisplay close];
     if (!worker) return NSTerminateNow;
     [self requestStop];
     return NSTerminateLater;
@@ -829,6 +1078,10 @@ static NSArray<NSString *> *packagedArguments(void) {
     NSURL *settingsURL = [resources URLByAppendingPathComponent:@"settings.plist"];
     NSDictionary *settings = [NSDictionary dictionaryWithContentsOfURL:settingsURL];
     NSString *runtime = stringField(settings, @"Python"), *probe = stringField(settings, @"Probe");
+    if (!probe.length) {
+        probe = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:
+            @"Contents/Helpers/Being Bridge M0.app/Contents/MacOS/BeingBridgeM0Probe"];
+    }
     NSString *work = stringField(settings, @"Work"), *tools = stringField(settings, @"Tools");
     NSString *live = [[resources URLByAppendingPathComponent:@"m1/live.py"] path];
     NSFileManager *files = NSFileManager.defaultManager;
@@ -838,6 +1091,7 @@ static NSArray<NSString *> *packagedArguments(void) {
 
     NSDictionary *environment = @{
         @"TMPDIR":[work stringByAppendingPathComponent:@"tmp/"],
+        @"BEING_BRIDGE_DECK_CONFIG":[work stringByAppendingPathComponent:@"deck.sshconfig"],
         @"XDG_CACHE_HOME":[work stringByAppendingPathComponent:@"cache"],
         @"MPLCONFIGDIR":[work stringByAppendingPathComponent:@"cache/matplotlib"],
         @"NUMBA_CACHE_DIR":[work stringByAppendingPathComponent:@"cache/numba"],
@@ -868,7 +1122,7 @@ int main(int argc, const char *argv[]) {
         if (!arguments) {
             NSAlert *notice = [NSAlert new];
             notice.messageText = @"找不到字幕所需的工作檔";
-            notice.informativeText = @"請接上建置時使用的工作碟，並確認本機 Python 環境與音訊探針仍在原位置。";
+        notice.informativeText = @"請接上建置時使用的工作碟，並確認本機 Python 環境仍在原位置。";
             [notice runModal];
             return 1;
         }

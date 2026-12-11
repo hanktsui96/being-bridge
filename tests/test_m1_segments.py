@@ -35,6 +35,20 @@ class LongUtteranceBoundaries(unittest.TestCase):
                 self.assertEqual(len(lengths), 2)
                 self.assertTrue(390 < lengths[0] < 405)
 
+    def test_music_does_not_bridge_short_phrases(self):
+        splitter = Segmenter()
+        levels = ([65, 80, 98, 75, 47] * 15 + [1000] * 55 + [65, 80, 98, 75, 47] * 9
+                  + [600] * 60 + [65, 80, 98, 75, 47] * 12)
+        finals = []
+        for level in levels:
+            item = splitter.push(frame(level))
+            if item and not item.draft:
+                finals.append(item)
+        self.assertEqual(len(finals), 2)
+        self.assertAlmostEqual(finals[0].end_s, 2.60)
+        self.assertAlmostEqual(finals[1].end_s, 4.70)
+        self.assertIsNone(splitter.finish())
+
     def test_short_lull_before_limit(self):
         lengths = self.split_and_check_pcm([2500] * 450 + [115] * 5 + [2500] * 95)
         self.assertTrue(450 < lengths[0] < 455)

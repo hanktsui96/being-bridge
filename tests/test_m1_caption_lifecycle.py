@@ -43,6 +43,29 @@ class DelayedTranslator:
 
 
 class CaptionLifecycle(unittest.TestCase):
+    def test_mixed_name_reuses_independent_review_and_keeps_first_on_error(self):
+        first, other, retry = "七點開小meeting。", "七點開Zoom Meeting。", "七點開zoom meeting。"
+        for failure in (False, True):
+            with self.subTest(failure=failure):
+                session = make_session()
+                session.args.verify = True
+                session.engines.models = {"whisper": SimpleNamespace(resident=True)}
+                session.engines.secondary.return_value = ("whisper", "")
+                session.engines.decode.side_effect = [
+                    (first, "yue"), (other, "zh"),
+                    RuntimeError("重聽失敗") if failure else (retry, "yue"),
+                ]
+                session.audioq.put(segment(1))
+                session.audioq.close()
+                session.recognize()
+                session.reviewq.close()
+                session.reviews()
+                original, review = caption_events(session, 1)
+                self.assertEqual(original["source"], first if failure else retry)
+                self.assertEqual(review["alternate"], other)
+                self.assertEqual(session.engines.decode.call_count, 3)
+                self.assertEqual(session.count["review_errors"], 0)
+
     def test_same_text_promotes_inflight_translation_and_revised_text_cancels_it(self):
         for same in (False, True):
             with self.subTest(same=same):

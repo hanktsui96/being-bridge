@@ -28,9 +28,9 @@ static id find(id node, NSString *role, NSString *label) {
     return nil;
 }
 
-static id captionWindow(id application) {
+static id captionWindow(id application, NSString *title) {
     for (id window in attr(application, kAXWindowsAttribute)) {
-        if ([attr(window, kAXTitleAttribute) isEqual:@"Being Bridge · 即時字幕"] &&
+        if ([attr(window, kAXTitleAttribute) isEqual:title] &&
             ![attr(window, kAXMinimizedAttribute) boolValue]) return window;
     }
     return nil;
@@ -66,7 +66,7 @@ static BOOL exited(NSRunningApplication *app) {
     return app.terminated || (kill(app.processIdentifier, 0) == -1 && errno == ESRCH);
 }
 
-static BOOL checkLaunch(NSRunningApplication *app) {
+static BOOL checkLaunch(NSRunningApplication *app, NSString *title) {
     pid_t pid = app.processIdentifier;
     id application = CFBridgingRelease(AXUIElementCreateApplication(pid));
     double deadline = now() + 12;
@@ -74,7 +74,7 @@ static BOOL checkLaunch(NSRunningApplication *app) {
     CGWindowID number = 0;
     while (now() < deadline && !app.terminated) {
         tick();
-        panel = captionWindow(application);
+        panel = captionWindow(application, title);
         number = visiblePanel(pid, panel);
         if (number && app.active) break;
     }
@@ -104,7 +104,7 @@ static BOOL checkLaunch(NSRunningApplication *app) {
     unsigned samples = 0;
     do {
         tick();
-        if (app.terminated || visiblePanel(pid, captionWindow(application)) != number) {
+        if (app.terminated || visiblePanel(pid, captionWindow(application, title)) != number) {
             puts("FAIL caption_window_disappeared");
             return NO;
         }
@@ -120,7 +120,8 @@ int main(int argc, const char *argv[]) {
         if (argc != 2) { fputs("usage: m1_launch APP_PATH\n", stderr); return 64; }
         if (!AXIsProcessTrusted()) { fputs("test_requires_existing_accessibility_permission\n", stderr); return 77; }
         NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[1]]].URLByResolvingSymlinksInPath;
-        NSString *identifier = [NSBundle bundleWithURL:url].bundleIdentifier;
+        NSBundle *bundle = [NSBundle bundleWithURL:url];
+        NSString *identifier = bundle.bundleIdentifier;
         if (!identifier.length) { fputs("invalid_bundle\n", stderr); return 64; }
         NSMutableSet *existing = [NSMutableSet set];
         for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications)
@@ -148,11 +149,13 @@ int main(int argc, const char *argv[]) {
             return 1;
         }
         printf("new_pid=%d\n", launched.processIdentifier);
-        BOOL healthy = checkLaunch(launched);
+        NSString *version = [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+        NSString *title = [NSString stringWithFormat:@"Being Bridge %@ · 即時字幕", version];
+        BOOL healthy = checkLaunch(launched, title);
         AXError closeStatus = kAXErrorInvalidUIElement;
         if (healthy) {
             id app = CFBridgingRelease(AXUIElementCreateApplication(launched.processIdentifier));
-            id close = attr(captionWindow(app), kAXCloseButtonAttribute);
+            id close = attr(captionWindow(app, title), kAXCloseButtonAttribute);
             if (close) closeStatus = AXUIElementPerformAction((__bridge AXUIElementRef)close, kAXPressAction);
         }
         if (healthy) {

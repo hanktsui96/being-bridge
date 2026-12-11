@@ -68,6 +68,83 @@ static NSEvent *mouse(NSEventType type, NSPanel *p, NSPoint inWindow) {
                           windowNumber:p.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
 }
 
+// 離屏模式只替換螢幕的可用範圍。視窗、滑鼠事件及字形繪製仍走 AppKit。
+@interface FixtureDisplayCaptions : DesktopCaptions
+@end
+@implementation FixtureDisplayCaptions
+- (NSRect)visibleFrameForScreen:(NSScreen *)screen {
+    (void)screen;
+    return NSMakeRect(0, 0, 1440, 900);
+}
+@end
+
+static void selectMode(NSSegmentedControl *mode, NSInteger segment) {
+    mode.selectedSegment = segment;
+    check([mode sendAction:mode.action to:mode.target], "mode control dispatches its action");
+}
+
+static void dragPanel(NSPanel *p, NSPoint start, CGFloat dx, CGFloat dy) {
+    NSPoint end = [p convertPointToScreen:NSMakePoint(start.x + dx, start.y + dy)];
+    [p.contentView mouseDown:mouse(NSEventTypeLeftMouseDown, p, start)];
+    [p.contentView mouseDragged:mouse(NSEventTypeLeftMouseDragged, p, [p convertPointFromScreen:end])];
+    [p.contentView mouseUp:mouse(NSEventTypeLeftMouseUp, p, [p convertPointFromScreen:end])];
+}
+
+static NSUInteger countInk(NSView *view) {
+    NSBitmapImageRep *pixels = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
+    [view cacheDisplayInRect:view.bounds toBitmapImageRep:pixels];
+    check(pixels.samplesPerPixel == 4 && pixels.bitsPerSample == 8, "RGBA caption bitmap");
+    NSUInteger count = 0, rgba[4];
+    for (NSInteger y = 0; y < pixels.pixelsHigh; y += 2) {
+        for (NSInteger x = 0; x < pixels.pixelsWide; x += 2) {
+            [pixels getPixel:rgba atX:x y:y];
+            if (rgba[0] > 145 && rgba[3] > 145) count++;
+        }
+    }
+    return count;
+}
+
+static void checkFramed(CaptionOverlay *ui, DesktopCaptions *desktop) {
+    NSPanel *p = desktop.panel;
+    NSSegmentedControl *mode = [ui valueForKey:@"desktopMode"];
+    NSString *text = value(p);
+    NSUInteger initialInk = countInk(p.contentView);
+    check(mode.enabled && mode.selectedSegment == 0 && initialInk > 100, "start with readable click-through text");
+    selectMode(mode, 1);
+    check(desktop.framed && !p.ignoresMouseEvents && !p.opaque && p.level > NSFloatingWindowLevel &&
+          (p.styleMask & NSWindowStyleMaskNonactivatingPanel), "interactive translucent nonactivating top panel");
+    NSRect before = p.frame;
+    dragPanel(p, NSMakePoint(60, 48), -12, 9);
+    check(NSEqualRects(p.frame, NSOffsetRect(before, -12, 9)) && !p.ignoresMouseEvents, "frame stays movable after release");
+    before = p.frame;
+    dragPanel(p, NSMakePoint(NSWidth(before) - 12, 12), -NSWidth(before) / 4, 0);
+    NSRect small = p.frame;
+    check(fabs(NSWidth(small) - .75 * NSWidth(before)) <= 1 && fabs(NSHeight(small) - .75 * NSHeight(before)) <= 1 &&
+          NSMinX(small) == NSMinX(before) && NSMaxY(small) == NSMaxY(before), "corner shrinks around the top left");
+    selectMode(mode, 0);
+    NSUInteger smallInk = countInk(p.contentView);
+    check(p.ignoresMouseEvents && NSEqualRects(p.frame, small) && [value(p) isEqual:text] &&
+          smallInk > 0 && smallInk < initialInk * .8, "switching locks position and preserves smaller painted glyphs");
+    selectMode(mode, 1);
+    dragPanel(p, NSMakePoint(NSWidth(small) - 12, 12), 0, -NSHeight(small) / 5);
+    NSRect grown = p.frame;
+    check(fabs(NSWidth(grown) - 1.2 * NSWidth(small)) <= 2 && fabs(NSHeight(grown) - 1.2 * NSHeight(small)) <= 2,
+          "vertical corner drag grows both dimensions");
+    DesktopCaptions *restored = [[[desktop class] alloc] init];
+    CaptionLine *blank = [CaptionLine new];
+    [restored displayLines:@[blank, blank, blank] previous:@[blank, blank] showOriginal:YES size:23];
+    [restored showOnScreen:p.screen];
+    check(restored.framed && !restored.panel.ignoresMouseEvents && NSEqualRects(restored.panel.frame, grown),
+          "reopening restores mode, position and scale");
+    [restored hide];
+    selectMode(mode, 0);
+    NSUInteger grownInk = countInk(p.contentView);
+    check(grownInk > smallInk * 1.18 && [value(p) isEqual:text], "larger painted glyphs keep the same caption");
+    printf("PASS frame width %.0f -> %.0f -> %.0f, bright glyph samples %lu -> %lu -> %lu\n",
+           NSWidth(before), NSWidth(small), NSWidth(grown),
+           (unsigned long)initialInk, (unsigned long)smallInk, (unsigned long)grownInk);
+}
+
 static void checkReading(CaptionOverlay *ui, NSPanel *p, NSString *executable) {
     NSButton *source = [ui valueForKey:@"showSource"], *keep = [ui valueForKey:@"keepPrevious"];
     NSSegmentedControl *variant = [ui valueForKey:@"variants"];
@@ -123,7 +200,8 @@ static void checkReading(CaptionOverlay *ui, NSPanel *p, NSString *executable) {
     // 讓真實的 NSTask、管線與自然退出回呼跑完，子程序僅送出可重現的測試字幕。
     [ui setValue:executable forKey:@"pythonPath"];
     [ui setValue:@"--fixture-stream" forKey:@"scriptPath"];
-    [(NSComboBox *)[ui valueForKey:@"sources"] setStringValue:@"1"];
+    check([[ui valueForKey:@"sources"] isHidden] && [[ui valueForKey:@"refresh"] isHidden],
+          "Mac starts with no source picker");
     [ui startWorker:NO];
     double timeout = NSProcessInfo.processInfo.systemUptime + 4;
     while ([ui valueForKey:@"worker"] && NSProcessInfo.processInfo.systemUptime < timeout) runFor(.015);
@@ -156,6 +234,8 @@ static void checkReading(CaptionOverlay *ui, NSPanel *p, NSString *executable) {
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
     if (argc > 2 && (!strcmp(argv[2], "--fixture-stream") || !strcmp(argv[2], "--fixture-pause"))) {
+        NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
+        if (![args containsObject:@"--system-audio"] || [args containsObject:@"--pid"]) return 64;
         puts("{\"event\":\"caption\",\"id\":1,\"phase\":\"final\",\"source\":\"Last, not nine.\",\"traditional\":\"最後一句，不是九點。\",\"simplified\":\"最后一句，不是九点。\"}");
         fflush(stdout);
         if (!strcmp(argv[2], "--fixture-pause")) [NSThread sleepForTimeInterval:8];
@@ -163,11 +243,25 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     }
     NSApplication *app = NSApplication.sharedApplication;
     [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    BOOL offscreen = argc == 2 && !strcmp(argv[1], "--offscreen");
+    if (!offscreen && !NSScreen.screens.count) {
+        fputs("No desktop display is available. Use --offscreen for a 1440 x 900 test surface.\n", stderr);
+        return 77;
+    }
+    NSArray *placementKeys = @[@"DesktopCaptionOrigin", @"DesktopCaptionScale", @"DesktopCaptionFramed"];
+    for (NSString *key in placementKeys) [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
     checkReveal();
     CaptionOverlay *ui = [[CaptionOverlay alloc] initWithArguments:@[@"test", @"/usr/bin/false", @"/dev/null", @"/usr/bin/false"]];
     [ui applicationDidFinishLaunching:[NSNotification notificationWithName:NSApplicationDidFinishLaunchingNotification object:app]];
     NSPanel *main = [ui valueForKey:@"panel"];
     DesktopCaptions *desktop = [ui valueForKey:@"desktop"];
+    if (offscreen) {
+        DesktopCaptions *fixture = [FixtureDisplayCaptions new];
+        fixture.didPosition = desktop.didPosition;
+        [ui setValue:fixture forKey:@"desktop"];
+        desktop = fixture;
+        puts("Offscreen AppKit display fixture: 1440 x 900");
+    }
     NSPanel *p = desktop.panel;
     NSButton *on = [ui valueForKey:@"desktopSwitch"], *move = [ui valueForKey:@"moveDesktop"];
     NSSegmentedControl *variant = [ui valueForKey:@"variants"];
@@ -191,10 +285,11 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                                    withString:@" We meet at seven, not nine." startingAtIndex:0];
     event(ui, 1, @"original", @{@"source":revised});
     runFor(.55);
-    check([before isEqual:snapshot(p.contentView, chineseSlot)] && NSEqualRects(frame, p.frame),
-          "Chinese glyph pixels and panel stay put while the English wraps and paginates");
+    check(![value(p) containsString:@"九點見。"] && [value(p) containsString:@"暫譯修訂中"] &&
+          ![history.string containsString:@"九點見。"] && NSEqualPoints(frame.origin, p.frame.origin),
+          "source correction immediately retracts old time, with a revision notice");
     event(ui, 1, @"translating", @{@"traditional":@"七點", @"simplified":@"七点", @"partial":@YES});
-    check([value(p) hasSuffix:@"九點見。"] && [history.string containsString:@"暫譯"], "retranslation keeps the previous provisional line");
+    check(![value(p) containsString:@"九點見。"] && [history.string containsString:@"暫譯"], "no stale number during retranslation");
     event(ui, 1, @"final", @{@"traditional":@"七點見，不是九點。", @"simplified":@"七点见，不是九点。"});
     runFor(.55);
     check([value(p) hasSuffix:@"七點見，不是九點。"] && [history.string containsString:revised], "correct final and full history");
@@ -208,7 +303,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     [p.contentView mouseUp:mouse(NSEventTypeLeftMouseUp, p, NSMakePoint(48, 60))];
     check(NSEqualPoints(p.frame.origin, NSMakePoint(was.x + 14, was.y + 18)) && p.ignoresMouseEvents &&
           !desktop.positioning && [move.title isEqual:@"調整位置"], "drag and automatic click-through lock");
-    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"DesktopCaptionOrigin"];
+    checkFramed(ui, desktop);
+    for (NSString *key in placementKeys) [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
     event(ui, 2, @"draft", @{@"source":@"A new sentence."});
     event(ui, 1, @"review", @{@"review":@"different", @"alternate":@"old review"});
     check([value(p) containsString:@"七點見，不是九點。"] && ![value(p) containsString:@"old review"] &&
@@ -243,6 +339,12 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     check(newPlace != NSNotFound && fabs(scroll.contentView.bounds.origin.y - [ui topOfCharacter:newPlace] - 4) <= 1,
           "history reading anchor survives an earlier review and oldest cue eviction");
     [ui clear:nil];
+    event(ui, 70, @"final", @{@"source":@"Seven.", @"traditional":@"七點。"});
+    event(ui, 70, @"review", @{@"review":@"different", @"alternate":@"Eleven.", @"message":@"請核對數字表記"});
+    check([value(p) containsString:@"請核對數字表記"] && ![value(p) containsString:@"Eleven."],
+          "review notice on desktop without replacing primary translation");
+    [ui clear:nil];
+    check(![value(p) containsString:@"請核對"], "clear review notice");
     checkReading(ui, p, NSProcessInfo.processInfo.arguments.firstObject);
     on.state = NSControlStateValueOff; [ui toggleDesktop:on];
     check(!p.visible && !main.hidesOnDeactivate, "toggle off restores controls");

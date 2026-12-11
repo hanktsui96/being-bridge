@@ -1,4 +1,4 @@
-"""指定 macOS 播放程序 → 本機原文、繁體及簡體字幕。"""
+"""播放音訊 → 本機原文、繁體及簡體字幕。"""
 import argparse
 import json
 import math
@@ -11,13 +11,14 @@ import sys
 import threading
 import time
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 
 from asr import QWEN_LANGUAGES, WHISPER_LANGUAGES
 from recognition import Recognizers, language_code
-from segments import FRAME, Segmenter
+from segments import FRAME, RATE, MAX_FRAMES, Segmenter
 from translate import Translator
-from review import compare_sources
+from review import compare_sources, confirms_name, mixed_word
 
 
 def pcm_frames(pipe):
@@ -144,6 +145,32 @@ class Session:
             self.retract_draft(lost, "此片段的原語辨識已因佇列滿載略過。")
             self.overload(lost, "原語辨識")
 
+    def check_mixed_name(self, utterance, wav, text, language):
+        """在定稿前核對漏掉的外文。辨識文字不會成為任何模型的提示。"""
+        first = mixed_word(text)
+        if not first or self.audioq.depth() or self.reviewq.depth():
+            return text, None
+        other = None
+        try:
+            engine, _ = self.engines.secondary("qwen", language)
+            if not engine or not self.engines.models[engine].resident:
+                return text, None
+            other, _ = self.engines.decode(engine, wav)
+            second = mixed_word(other)
+            if second and second[2].endswith(first[2]) and len(second[2]) >= len(first[2]) + 2:
+                # 只改變分析窗對齊，不刪音訊。積壓或逾時立即沿用初次結果。
+                deadline = time.monotonic() + .65
+                for ms in (20, 40, 30, 50):
+                    if self.stop.is_set() or self.audioq.depth() or time.monotonic() >= deadline:
+                        break
+                    padded = replace(utterance, pcm=bytes(ms * RATE // 1000 * 2) + utterance.pcm)
+                    retry, code = self.engines.decode("qwen", padded.wav())
+                    if code == language and confirms_name(first, second, retry):
+                        return retry, other
+        except (OSError, ValueError, RuntimeError):
+            pass  # 額外複核失敗不能丟掉原文。一般複核仍會回報不可用。
+        return text, other
+
     def recognize(self):
         previous_key, previous_result = None, None
         while (utterance := self.audioq.get()) is not None and not self.stop.is_set():
@@ -165,6 +192,9 @@ class Session:
                     if not utterance.draft:
                         self.retract_draft(utterance, "此片段未辨識出原文。")
                     continue
+                checked = None
+                if self.args.verify and not utterance.draft and engine == "qwen" and language in ("zh", "yue"):
+                    text, checked = self.check_mixed_name(utterance, wav, text, language)
                 meta.update(source=text, language=language, recognizer=engine)
                 if utterance.draft:
                     with self.lock:
@@ -180,7 +210,7 @@ class Session:
                         self.note("originals")
                         self.emit("caption", phase="original", **meta)
                     if self.args.verify:
-                        self.overload(self.reviewq.put((meta, wav)), "第二模型複核")
+                        self.overload(self.reviewq.put((meta, wav, checked)), "第二模型複核")
                 lost = self.transq.put((meta, utterance.draft), utterance.draft)
                 if lost is not None:
                     self.emit("caption", phase="translation_skipped",
@@ -243,13 +273,14 @@ class Session:
 
     def reviews(self):
         while (item := self.reviewq.get()) is not None and not self.stop.is_set():
-            meta, wav = item
+            meta, wav, other = item
             try:
                 engine, message = self.engines.secondary(meta["recognizer"], meta["language"])
                 if not engine:
                     self.emit("caption", phase="review", review="skipped", message=message, **meta)
                     continue
-                other, _ = self.engines.decode(engine, wav)
+                if not other:
+                    other, _ = self.engines.decode(engine, wav)
                 if not other:
                     raise ValueError("第二模型沒有辨識結果")
                 if self.stop.is_set():
@@ -267,12 +298,21 @@ class Session:
                                    lambda message: self.emit("status", message=message))
         if self.stop.is_set():
             return
-        stream = [self.args.probe, "--stream", str(self.args.pid)]
+        if self.args.all_playback:
+            stream = [self.args.probe, "--all-playback"]
+            source = "Deck 全機播放聲音"
+        elif self.args.system_audio:
+            stream = [self.args.probe, "--stream", "--system-audio"]
+            source = "Mac 全機播放聲音"
+        else:
+            stream = [self.args.probe, "--stream", str(self.args.pid)]
+            source = "所選播放程序的聲音"
         if self.args.mute_source:
             stream.append("--mute-while-tapped")
         probe = subprocess.Popen(stream, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.probe = probe
         resampler = None
+        stream_ended = False
         log = queue.Queue()
         def diagnostics():
             for line in probe.stderr:
@@ -296,7 +336,7 @@ class Session:
                 if line.startswith("status="):
                     raise RuntimeError("擷取無法開始：" + line)
                 if line.startswith("phase=start_io"):
-                    self.emit("status", message="正在開啟指定程序的音訊；若 macOS 詢問，請允許系統音訊錄製")
+                    self.emit("status", message=f"正在開啟{source}。若 macOS 詢問，請允許系統音訊錄製")
                 if line == "phase=streaming":
                     break
             if self.stop.is_set():
@@ -312,9 +352,29 @@ class Session:
             for worker in workers:
                 worker.start()
             self.start = time.monotonic()
-            self.emit("ready", message="正在接收所選程序的音訊", pid=self.args.pid, sample_rate=rate)
+            self.emit("ready", message=f"正在接收{source}", pid=self.args.pid, sample_rate=rate)
             segmenter = Segmenter()
             next_metrics = self.start + 10
+            # 取樣時間只計有資料的部分。上游暫停送樣本時，記下恢復點，
+            # 讓中斷後的字幕仍使用本次擷取的時鐘，亦不推遲前一句的時間。
+            offsets = deque([(0, 0.0)])
+
+            def capture_time(seconds):
+                for boundary, shift in reversed(offsets):
+                    if seconds >= boundary:
+                        return seconds + shift
+                return seconds
+
+            def submit(item):
+                if item is None:
+                    return
+                item.start_s = capture_time(item.start_s)
+                item.end_s = capture_time(item.end_s)
+                item.queued_at = time.monotonic()
+                if not item.draft:
+                    self.note("segments")
+                self.queue_audio(item)
+
             last_frame_at = self.start
             last_voice_notice = self.start
             voice_was_quiet = False
@@ -323,15 +383,18 @@ class Session:
                 if self.stop.is_set() or (self.args.seconds and now - self.start >= self.args.seconds):
                     break
                 if frame is None:
-                    item = segmenter.finish_after_gap(now - last_frame_at)
+                    submit(segmenter.finish_after_gap(now - last_frame_at))
                 else:
+                    if now - last_frame_at >= .25:
+                        submit(segmenter.finish_after_gap(now - last_frame_at))
+                        boundary = segmenter.clock * FRAME / RATE
+                        shift = now - self.start - boundary
+                        if shift > offsets[-1][1]:
+                            offsets.append((boundary, shift))
+                        while len(offsets) > 1 and offsets[1][0] < boundary - MAX_FRAMES * FRAME / RATE:
+                            offsets.popleft()
                     last_frame_at = now
-                    item = segmenter.push(frame)
-                if item is not None:
-                    item.queued_at = time.monotonic()
-                    if not item.draft:
-                        self.note("segments")
-                    self.queue_audio(item)
+                    submit(segmenter.push(frame))
                 if frame is not None and segmenter.frames:
                     last_voice_notice = now
                     if voice_was_quiet:
@@ -346,11 +409,9 @@ class Session:
             else:
                 if resampler.wait(timeout=3) and not self.stop.is_set():
                     raise RuntimeError("本機音訊重採樣失敗")
-            tail = segmenter.finish()
-            if tail and not self.stop.is_set():
-                tail.queued_at = time.monotonic()
-                self.note("segments")
-                self.queue_audio(tail)
+                stream_ended = True
+            if not self.stop.is_set():
+                submit(segmenter.finish())
         finally:
             if probe.poll() is None:
                 probe.terminate()
@@ -384,11 +445,16 @@ class Session:
                 raise RuntimeError("擷取結束：" + ", ".join(failures))
             if "source_gone" in failures:
                 self.emit("status", message="所選播放程序已結束")
+            elif stream_ended and probe.returncode and not self.stop.is_set():
+                raise RuntimeError(f"{source}意外中斷（退出碼 {probe.returncode}），請檢查連線或音訊裝置後再按開始")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Being Bridge 本地雙語字幕")
-    parser.add_argument("--pid", required=True, type=int)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--pid", type=int)
+    target.add_argument("--system-audio", action="store_true", help="Mac 的全機播放聲音")
+    target.add_argument("--all-playback", action="store_true", help="Steam Deck 目前輸出的全機播放聲音")
     parser.add_argument("--asr", choices=("auto", "qwen", "whisper"), default="auto")
     parser.add_argument("--language", default="auto", help="auto 或來源語言代碼，例如 yue、ja、ko、th")
     parser.add_argument("--verify", action="store_true", help="用另一個本機模型複核確定原文")
@@ -397,9 +463,14 @@ def main():
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--probe", default=os.environ.get("BEING_BRIDGE_PROBE"))
     args = parser.parse_args()
-    if (args.pid <= 0 or args.seconds < 0 or not math.isfinite(args.seconds)
-            or not args.probe or not Path(args.probe).is_file()):
-        parser.error("請使用本機啟動腳本並指定可用的播放程序 PID")
+    if args.pid is not None and args.pid <= 0:
+        parser.error("播放程序 PID 必須為正整數")
+    if args.all_playback and args.mute_source:
+        parser.error("Deck 全機播放聲音不支援靜音原聲")
+    if args.seconds < 0 or not math.isfinite(args.seconds):
+        parser.error("擷取秒數必須為有限的非負數")
+    if not args.probe or not Path(args.probe).is_file():
+        parser.error("找不到音訊探針。請使用 Being Bridge 或本機啟動腳本")
     if args.asr == "qwen" and args.language != "auto" and language_code(args.language, "qwen") not in QWEN_LANGUAGES:
         parser.error("此來源語言請使用 --asr whisper，或選擇 Qwen 支援的語言碼")
     if args.language != "auto" and language_code(args.language, "whisper") not in WHISPER_LANGUAGES:

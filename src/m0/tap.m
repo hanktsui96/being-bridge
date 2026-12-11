@@ -167,7 +167,7 @@ static bool cleanupOK(const char *stage, OSStatus err) {
     return false;
 }
 
-// seconds == 0 選用串流。維持單一套程序選擇、權限與清理流程。
+// pid == 0 擷取全機播放，seconds == 0 選用串流。
 static int capture(pid_t pid, unsigned seconds, bool mute, bool referenceCheck) {
     AudioObjectID process = kAudioObjectUnknown, tap = kAudioObjectUnknown, device = kAudioObjectUnknown;
     AudioDeviceIOProcID ioProc = NULL;
@@ -175,6 +175,7 @@ static int capture(pid_t pid, unsigned seconds, bool mute, bool referenceCheck) 
     const char *result = NULL;
     const char *stage = "resolve_pid";
     Meter m = {.referenceCheck = referenceCheck};
+    bool systemAudio = pid == 0;
     bool streaming = seconds == 0;
     PCMStream pcm = {0};
     FILE *log = streaming ? stderr : stdout;
@@ -184,20 +185,26 @@ static int capture(pid_t pid, unsigned seconds, bool mute, bool referenceCheck) 
     OSStatus err = noErr;
     uint64_t deadline;
 
-    fprintf(log, "source_pid=%d seconds=%u mode=%s\n", pid, seconds, mute ? "mute-while-tapped" : "unmuted");
-    if (processGone(pid)) {
+    if (systemAudio) fputs("source=system_audio\n", log);
+    else fprintf(log, "source_pid=%d seconds=%u mode=%s\n", pid, seconds, mute ? "mute-while-tapped" : "unmuted");
+    if (!systemAudio && processGone(pid)) {
         fputs("status=source_gone\n", log);
         return 3;
     }
     alarm(60);
-    err = getProperty(kAudioObjectSystemObject, kAudioHardwarePropertyTranslatePIDToProcessObject,
-                      sizeof(pid), &pid, sizeof(process), &process);
-    if (err) goto cleanup;
-    if (process == kAudioObjectUnknown) {
-        result = "source_unavailable";
-        goto cleanup;
+    if (systemAudio) {
+        // 排除清單為空，讓 Core Audio 自動納入新開始播放的程序。
+        desc = [[CATapDescription alloc] initMonoGlobalTapButExcludeProcesses:@[]];
+    } else {
+        err = getProperty(kAudioObjectSystemObject, kAudioHardwarePropertyTranslatePIDToProcessObject,
+                          sizeof(pid), &pid, sizeof(process), &process);
+        if (err) goto cleanup;
+        if (process == kAudioObjectUnknown) {
+            result = "source_unavailable";
+            goto cleanup;
+        }
+        desc = [[CATapDescription alloc] initMonoMixdownOfProcesses:@[@(process)]];
     }
-    desc = [[CATapDescription alloc] initMonoMixdownOfProcesses:@[@(process)]];
     desc.privateTap = YES;
     desc.name = @"Being Bridge M0";
     desc.muteBehavior = mute ? CATapMutedWhenTapped : CATapUnmuted;
@@ -247,7 +254,7 @@ static int capture(pid_t pid, unsigned seconds, bool mute, bool referenceCheck) 
     alarm(0);
     if (streaming) {
         fputs("phase=streaming\n", log);
-        while (!interrupted && !processGone(pid)) {
+        while (!interrupted && (systemAudio || !processGone(pid))) {
             bool busy;
             result = drainPCM(&pcm, &busy);
             if (result) break;
@@ -258,7 +265,7 @@ static int capture(pid_t pid, unsigned seconds, bool mute, bool referenceCheck) 
     }
     puts("phase=measuring");
     deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)seconds * 1000000000;
-    while (!interrupted && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline && !processGone(pid)) {
+    while (!interrupted && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline && (systemAudio || !processGone(pid))) {
         usleep(20000);
     }
 
@@ -283,7 +290,7 @@ cleanup:
     if (started && !streaming) {
         printLevels(&m);
         if (interrupted) result = "interrupted";
-        else if (processGone(pid)) result = "source_gone";
+        else if (!systemAudio && processGone(pid)) result = "source_gone";
         else if (m.invalidData) result = "format_error";
         else if (!m.callbacks) result = "no_callbacks";
         else if (!m.samples) result = "no_samples";
@@ -299,17 +306,19 @@ int main(int argc, char **argv) {
         if (argc == 2 && !strcmp(argv[1], "--list-sources")) return listSources();
         bool streaming = argc >= 3 && !strcmp(argv[1], "--stream");
         bool mute = false, referenceCheck = false;
-        long pid = argc >= 3 ? positiveNumber(argv[streaming ? 2 : 1], INT_MAX) : 0;
+        const char *source = argc >= 3 ? argv[streaming ? 2 : 1] : "";
+        bool systemAudio = !strcmp(source, "--system-audio");
+        long pid = positiveNumber(source, INT_MAX);
         long seconds = !streaming && argc >= 3 ? positiveNumber(argv[2], MaxSeconds) : 0;
-        bool valid = pid > 0 && (streaming || seconds > 0);
+        bool valid = (systemAudio || pid > 0) && (streaming || seconds > 0);
         for (int i = 3; i < argc && valid; ++i) {
             if (!strcmp(argv[i], "--mute-while-tapped") && !mute) mute = true;
             else if (!streaming && !strcmp(argv[i], "--reference-checkpoint") && !referenceCheck) referenceCheck = true;
             else valid = false;
         }
         if (!valid) {
-            fprintf(stderr, "Usage: BeingBridgeM0Probe PID SECONDS(1..%d) [--mute-while-tapped] [--reference-checkpoint]\n", MaxSeconds);
-            fputs("       BeingBridgeM0Probe --stream PID [--mute-while-tapped] | PCM_CONSUMER\n"
+            fprintf(stderr, "Usage: BeingBridgeM0Probe PID|--system-audio SECONDS(1..%d) [--mute-while-tapped] [--reference-checkpoint]\n", MaxSeconds);
+            fputs("       BeingBridgeM0Probe --stream PID|--system-audio [--mute-while-tapped] | PCM_CONSUMER\n"
                   "       BeingBridgeM0Probe --list-sources\n", stderr);
             return 64;
         }

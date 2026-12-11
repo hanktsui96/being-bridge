@@ -9,39 +9,79 @@ static NSUInteger liveRows(BOOL original, NSUInteger slot, NSUInteger lanes) {
     return rowsPerSlot(lanes - (original ? 1 : 0));
 }
 
+static CGFloat baseWidth(NSRect available) { return MIN(980, floor(NSWidth(available) * .84)); }
+
+@interface DesktopCaptions ()
+- (void)resizeFromFrame:(NSRect)frame byFactor:(CGFloat)factor;
+- (void)finishAdjustment;
+@end
+
 @interface CaptionCanvas : NSView
 @property (nonatomic, weak) DesktopCaptions *owner;
 @property (nonatomic, copy) NSArray<CaptionLine *> *lines;
 @property (nonatomic, copy) NSArray<CaptionLine *> *previous;
 @property (nonatomic) CGFloat size;
+@property (nonatomic) CGFloat scale;
 @property (nonatomic) BOOL original;
 @end
 
 @implementation CaptionCanvas {
-    NSPoint _dragPoint, _dragOrigin;
+    NSPoint _dragPoint;
+    NSRect _dragFrame;
+    BOOL _resizing, _didDrag;
 }
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
 - (BOOL)mouseDownCanMoveWindow { return NO; }
+- (NSRect)resizeGrip {
+    return NSMakeRect(NSMaxX(self.bounds) - 28, NSMaxY(self.bounds) - 28, 28, 28);
+}
+- (void)resetCursorRects {
+    [super resetCursorRects];
+    if (!self.owner.framed) return;
+    NSRect body, bottom;
+    NSDivideRect(self.bounds, &bottom, &body, 28, NSMaxYEdge);
+    [self addCursorRect:body cursor:NSCursor.openHandCursor];
+    bottom.size.width = MAX(0, NSWidth(bottom) - 28);
+    [self addCursorRect:bottom cursor:NSCursor.openHandCursor];
+    NSCursor *resize = NSCursor.crosshairCursor;
+    if (@available(macOS 15.0, *))
+        resize = [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomRight
+                                            inDirections:NSCursorFrameResizeDirectionsAll];
+    [self addCursorRect:self.resizeGrip cursor:resize];
+}
 - (void)mouseDown:(NSEvent *)event {
     _dragPoint = [self.window convertPointToScreen:event.locationInWindow];
-    _dragOrigin = self.window.frame.origin;
+    _dragFrame = self.window.frame;
+    _resizing = self.owner.framed && NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.resizeGrip);
+    _didDrag = NO;
 }
 - (void)mouseDragged:(NSEvent *)event {
-    if (!self.owner.positioning) return;
+    if (!self.owner.framed && !self.owner.positioning) return;
     NSPoint p = [self.window convertPointToScreen:event.locationInWindow];
-    [self.window setFrameOrigin:NSMakePoint(_dragOrigin.x + p.x - _dragPoint.x, _dragOrigin.y + p.y - _dragPoint.y)];
+    CGFloat dx = p.x - _dragPoint.x, dy = p.y - _dragPoint.y;
+    _didDrag = YES;
+    if (_resizing) {
+        CGFloat dw = dx / NSWidth(_dragFrame), dh = -dy / NSHeight(_dragFrame);
+        [self.owner resizeFromFrame:_dragFrame byFactor:1 + (fabs(dw) >= fabs(dh) ? dw : dh)];
+    } else {
+        [self.window setFrameOrigin:NSMakePoint(NSMinX(_dragFrame) + dx, NSMinY(_dragFrame) + dy)];
+    }
 }
 - (void)mouseUp:(NSEvent *)event {
     (void)event;
-    if (!self.owner.positioning) return;
-    self.owner.positioning = NO;
-    if (self.owner.didPosition) self.owner.didPosition();
+    if (self.owner.positioning) {
+        self.owner.positioning = NO;
+        if (self.owner.didPosition) self.owner.didPosition();
+    } else if (self.owner.framed && _didDrag) {
+        [self.owner finishAdjustment];
+    }
 }
 - (NSString *)accessibilityValue {
     NSMutableArray *reading = [NSMutableArray new];
     for (CaptionLine *line in self.previous) if (line.visibleText.length) [reading addObject:line.visibleText];
     [reading addObjectsFromArray:[self.lines valueForKey:@"visibleText"] ?: @[]];
+    if (self.owner.notice.length) [reading addObject:self.owner.notice];
     return [reading componentsJoinedByString:@"\n"];
 }
 
@@ -94,38 +134,77 @@ static NSUInteger liveRows(BOOL original, NSUInteger slot, NSUInteger lanes) {
     [NSGraphicsContext restoreGraphicsState];
 }
 
+- (CGFloat)layoutHeight {
+    CGFloat height = 2 * insetY + (self.owner.notice.length ? 28 : 0);
+    height += self.previous.count * (rowsPerSlot(self.previous.count) * lineHeight(round(self.size * .84)) + 3);
+    for (NSUInteger i = 0; i < self.lines.count; i++)
+        height += liveRows(self.original, i, self.lines.count) * lineHeight(slotFont(self.original, i, self.size)) + 3;
+    return height;
+}
+
 - (void)drawRect:(NSRect)dirty {
     // 半透明視窗在改字或清空後必須擦掉上一幀的墨跡。
     [NSColor.clearColor setFill];
     NSRectFillUsingOperation(dirty, NSCompositingOperationCopy);
-    if (self.owner.positioning) {
+    if (self.owner.positioning || self.owner.framed) {
         NSBezierPath *box = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 2, 2) xRadius:12 yRadius:12];
-        [[NSColor colorWithWhite:.08 alpha:.70] setFill]; [box fill];
-        [[NSColor colorWithWhite:1 alpha:.8] setStroke]; [box stroke];
+        [[NSColor colorWithWhite:.06 alpha:self.owner.framed ? .16 : .70] setFill]; [box fill];
+        [[NSColor colorWithWhite:1 alpha:.55] setStroke]; [box stroke];
+    }
+    if (self.owner.framed) {
+        NSPoint corner = NSMakePoint(NSMaxX(self.bounds) - 9, NSMaxY(self.bounds) - 9);
+        NSBezierPath *grip = [NSBezierPath bezierPath];
+        for (CGFloat length = 5; length <= 11; length += 6) {
+            [grip moveToPoint:NSMakePoint(corner.x - length, corner.y)];
+            [grip lineToPoint:NSMakePoint(corner.x, corner.y - length)];
+        }
+        grip.lineWidth = 1.6;
+        grip.lineCapStyle = NSLineCapStyleRound;
+        [[NSColor colorWithWhite:1 alpha:.9] setStroke]; [grip stroke];
+    } else if (self.owner.positioning) {
         [@"拖曳字幕，放開即固定" drawAtPoint:NSMakePoint(insetX, NSHeight(self.bounds) - 23)
                  withAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12 weight:NSFontWeightMedium],
                                   NSForegroundColorAttributeName:NSColor.whiteColor}];
     }
+    // 在同一套文字座標中排版，再以視窗比例繪製字形、描邊及行距。
+    [NSGraphicsContext saveGraphicsState];
+    NSAffineTransform *zoom = [NSAffineTransform transform];
+    [zoom scaleBy:self.scale];
+    [zoom concat];
+    CGFloat textWidth = NSWidth(self.bounds) / self.scale - 2 * insetX;
     CGFloat top = insetY;
+    if (self.owner.notice.length) {
+        NSDictionary *attributes = @{NSFontAttributeName:[NSFont systemFontOfSize:14 weight:NSFontWeightSemibold],
+                                      NSForegroundColorAttributeName:[NSColor colorWithRed:1 green:.83 blue:.50 alpha:1]};
+        NSString *notice = self.owner.notice;
+        CGFloat width = MIN(textWidth, ceil([notice sizeWithAttributes:attributes].width) + 20);
+        NSRect badge = NSMakeRect(insetX, top, width, 24);
+        [[NSColor colorWithWhite:.07 alpha:.90] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:badge xRadius:6 yRadius:6] fill];
+        [notice drawInRect:NSInsetRect(badge, 10, 2) withAttributes:attributes];
+        top += 28;
+    }
     CGFloat priorSize = round(self.size * .84);
     NSUInteger priorRows = rowsPerSlot(self.previous.count);
     for (CaptionLine *line in self.previous) {
-        NSRect slot = NSMakeRect(insetX, top, NSWidth(self.bounds) - 2 * insetX, priorRows * lineHeight(priorSize));
+        NSRect slot = NSMakeRect(insetX, top, textWidth, priorRows * lineHeight(priorSize));
         [self drawLine:line inSlot:slot size:priorSize rows:priorRows previous:YES];
         top = NSMaxY(slot) + 3;
     }
     for (NSUInteger i = 0; i < self.lines.count; i++) {
         CGFloat size = slotFont(self.original, i, self.size);
         NSUInteger rows = liveRows(self.original, i, self.lines.count);
-        NSRect slot = NSMakeRect(insetX, top, NSWidth(self.bounds) - 2 * insetX, rows * lineHeight(size));
+        NSRect slot = NSMakeRect(insetX, top, textWidth, rows * lineHeight(size));
         [self drawLine:self.lines[i] inSlot:slot size:size rows:rows previous:NO];
         top = NSMaxY(slot) + 3;
     }
+    [NSGraphicsContext restoreGraphicsState];
 }
 @end
 
 @implementation DesktopCaptions {
     CaptionCanvas *_canvas;
+    CGFloat _preferredScale;
     BOOL _placed;
 }
 
@@ -138,13 +217,18 @@ static NSUInteger liveRows(BOOL original, NSUInteger slot, NSUInteger lanes) {
     _panel.backgroundColor = NSColor.clearColor;
     _panel.hasShadow = NO;
     _panel.hidesOnDeactivate = NO;
-    _panel.ignoresMouseEvents = YES;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    _framed = [defaults boolForKey:@"DesktopCaptionFramed"];
+    _preferredScale = [defaults doubleForKey:@"DesktopCaptionScale"];
+    if (!isfinite(_preferredScale) || _preferredScale <= 0) _preferredScale = 1;
+    _panel.ignoresMouseEvents = !_framed;
     _panel.level = NSStatusWindowLevel;
     _panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
                                 NSWindowCollectionBehaviorCanJoinAllApplications | NSWindowCollectionBehaviorIgnoresCycle;
     _canvas = [CaptionCanvas new];
     _canvas.owner = self;
     _canvas.size = 23;
+    _canvas.scale = 1;
     _canvas.accessibilityElement = YES;
     _canvas.accessibilityRole = NSAccessibilityStaticTextRole;
     _canvas.accessibilityLabel = @"影片字幕";
@@ -154,35 +238,67 @@ static NSUInteger liveRows(BOOL original, NSUInteger slot, NSUInteger lanes) {
     return self;
 }
 
+- (NSSize)captionSizeIn:(NSRect)available {
+    CGFloat width = baseWidth(available), height = _canvas.layoutHeight;
+    CGFloat maxScale = MIN(NSWidth(available) / width, NSHeight(available) / height);
+    _canvas.scale = MIN(MAX(.5, _preferredScale), maxScale);
+    return NSMakeSize(round(width * _canvas.scale), ceil(height * _canvas.scale));
+}
+
+- (void)placeSize:(NSSize)size at:(NSPoint)origin within:(NSRect)available {
+    origin.x = MIN(MAX(NSMinX(available), origin.x), NSMaxX(available) - size.width);
+    origin.y = MIN(MAX(NSMinY(available), origin.y), NSMaxY(available) - size.height);
+    NSRect frame = (NSRect){origin, size};
+    if (!NSEqualRects(_panel.frame, frame)) [_panel setFrame:frame display:YES];
+    _canvas.needsDisplay = YES;
+}
+
+- (NSRect)visibleFrameForScreen:(NSScreen *)screen {
+    return (screen ?: _panel.screen ?: NSScreen.mainScreen).visibleFrame;
+}
+
 - (void)fitOnScreen:(NSScreen *)screen {
-    if (!screen) return;
-    NSRect available = screen.visibleFrame;
-    CGFloat width = MIN(980, floor(NSWidth(available) * .84));
-    CGFloat height = 2 * insetY;
-    height += _canvas.previous.count * (rowsPerSlot(_canvas.previous.count) * lineHeight(round(_canvas.size * .84)) + 3);
-    for (NSUInteger i = 0; i < MAX(1UL, _canvas.lines.count); i++)
-        height += liveRows(_canvas.original, i, _canvas.lines.count) * lineHeight(slotFont(_canvas.original, i, _canvas.size)) + 3;
+    NSRect available = [self visibleFrameForScreen:screen];
     NSPoint origin = _panel.frame.origin;
     if (!_placed) {
-        origin = NSMakePoint(round(NSMidX(available) - width / 2), round(NSMinY(available) + NSHeight(available) * .09));
         NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"DesktopCaptionOrigin"];
         if (saved.length) {
             NSPoint p = NSPointFromString(saved);
             for (NSScreen *candidate in NSScreen.screens) {
                 if (NSPointInRect(p, candidate.visibleFrame)) {
                     available = candidate.visibleFrame;
-                    width = MIN(980, floor(NSWidth(available) * .84));
-                    origin = p;
                     break;
                 }
             }
+            if (NSPointInRect(p, available)) {
+                origin = p;
+                _placed = YES;
+            }
         }
-        _placed = YES;
     }
-    origin.x = MIN(MAX(NSMinX(available), origin.x), NSMaxX(available) - width);
-    origin.y = MIN(MAX(NSMinY(available), origin.y), NSMaxY(available) - height);
-    NSRect frame = NSMakeRect(origin.x, origin.y, width, height);
-    if (!NSEqualRects(_panel.frame, frame)) [_panel setFrame:frame display:YES];
+    if (NSIsEmptyRect(available)) return;
+    NSSize size = [self captionSizeIn:available];
+    if (!_placed)
+        origin = NSMakePoint(round(NSMidX(available) - size.width / 2), round(NSMinY(available) + NSHeight(available) * .09));
+    [self placeSize:size at:origin within:available];
+    _placed = YES;
+}
+
+- (void)resizeFromFrame:(NSRect)frame byFactor:(CGFloat)factor {
+    NSRect available = [self visibleFrameForScreen:nil];
+    if (NSIsEmptyRect(available)) return;
+    _preferredScale = NSWidth(frame) * factor / baseWidth(available);
+    NSSize size = [self captionSizeIn:available];
+    _preferredScale = _canvas.scale;
+    [self placeSize:size at:NSMakePoint(NSMinX(frame), NSMaxY(frame) - size.height) within:available];
+}
+
+- (void)finishAdjustment {
+    if (!_placed) return;
+    [self fitOnScreen:_panel.screen ?: NSScreen.mainScreen];
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setObject:NSStringFromPoint(_panel.frame.origin) forKey:@"DesktopCaptionOrigin"];
+    [defaults setDouble:_preferredScale forKey:@"DesktopCaptionScale"];
 }
 
 - (void)screensChanged:(NSNotification *)notification {
@@ -197,15 +313,30 @@ static NSUInteger liveRows(BOOL original, NSUInteger slot, NSUInteger lanes) {
     self.positioning = NO;
     [_panel orderOut:nil];
 }
-- (void)setPositioning:(BOOL)positioning {
-    if (_positioning == positioning) return;
-    _positioning = positioning;
-    _panel.ignoresMouseEvents = !positioning;
-    if (!positioning) {
-        [self fitOnScreen:_panel.screen ?: NSScreen.mainScreen];
-        [NSUserDefaults.standardUserDefaults setObject:NSStringFromPoint(_panel.frame.origin) forKey:@"DesktopCaptionOrigin"];
-    }
+- (void)updateInteraction {
+    _panel.ignoresMouseEvents = !(_framed || _positioning);
+    [_panel invalidateCursorRectsForView:_canvas];
     _canvas.needsDisplay = YES;
+}
+- (void)setNotice:(NSString *)notice {
+    if ([_notice isEqualToString:notice]) return;
+    BOOL resized = (_notice.length == 0) != (notice.length == 0);
+    _notice = [notice copy];
+    if (resized && _placed) [self fitOnScreen:_panel.screen ?: NSScreen.mainScreen];
+    _canvas.needsDisplay = YES;
+}
+- (void)setFramed:(BOOL)framed {
+    if (_framed == framed) return;
+    self.positioning = NO;
+    _framed = framed;
+    [NSUserDefaults.standardUserDefaults setBool:framed forKey:@"DesktopCaptionFramed"];
+    [self updateInteraction];
+}
+- (void)setPositioning:(BOOL)positioning {
+    if (_positioning == positioning || (positioning && _framed)) return;
+    _positioning = positioning;
+    if (!positioning) [self finishAdjustment];
+    [self updateInteraction];
 }
 - (void)displayLines:(NSArray<CaptionLine *> *)lines showOriginal:(BOOL)original size:(CGFloat)size {
     [self displayLines:lines previous:@[] showOriginal:original size:size];

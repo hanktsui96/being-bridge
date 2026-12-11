@@ -90,6 +90,17 @@ class _ResidentWhisper:
             return code.decode(), score.value
 
 
+def vocabulary(text):
+    names = []
+    for raw in re.split(r"[,，、;；\r\n]+", text):
+        word = " ".join(raw.split())
+        if 0 < len(word) <= 48 and not any(c in word for c in "<>|") and word not in names:
+            names.append(word)
+        if len(names) == 32:
+            break
+    return names
+
+
 class ASR:
     def __init__(self, model_path=None, backend="qwen"):
         if backend not in ("qwen", "whisper"):
@@ -118,6 +129,8 @@ class ASR:
         from mlx_audio.stt import load_model
 
         self.model = load_model(str(self.path))
+        # 只接受使用者在設定中填寫的專名。辨識結果不能自行成為下一句的提示。
+        self.hotwords = vocabulary(os.environ.get("BEING_BRIDGE_VOCABULARY", ""))
 
     def detect_language(self, pcm16_wav_bytes):
         """回傳 Whisper 預測語碼與模型分數；靜音回傳 (None, 0.0)。"""
@@ -157,7 +170,8 @@ class ASR:
         if code != "auto" and selected is None:
             raise ValueError(f"Qwen3-ASR 不支援語言 {language}")
         signal = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
-        result = self.model.generate(signal, language=selected, temperature=0.0, max_tokens=256)
+        result = self.model.generate(signal, language=selected, temperature=0.0, max_tokens=256,
+                                     hotwords=self.hotwords or None)
         labels = result.language if isinstance(result.language, list) else [result.language]
         detected = next((label for label in labels if label), selected)
         self.last_language = next((key for key, name in QWEN_LANGUAGES.items() if name == detected), None)
