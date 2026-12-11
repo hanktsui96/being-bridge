@@ -1,6 +1,6 @@
 # Being Bridge
 
-**[v0.5.0 更新內容](CHANGELOG.md)** · **[繁中安裝與操作](docs/M1.md#從原始碼建置)**
+**[v0.5.0 原始碼預覽版](https://github.com/hanktsui96/being-bridge/releases/tag/v0.5.0)** · [下載 ZIP](https://github.com/hanktsui96/being-bridge/archive/refs/tags/v0.5.0.zip) · [下載 tar.gz](https://github.com/hanktsui96/being-bridge/archive/refs/tags/v0.5.0.tar.gz) · **[繁中安裝說明](https://github.com/hanktsui96/being-bridge/blob/v0.5.0/docs/M1.md#從原始碼建置)** · [更新內容](CHANGELOG.md)
 
 上一版 **[v0.3.1 預覽版](https://github.com/hanktsui96/being-bridge/releases/tag/v0.3.1)** · [下載原始碼 ZIP](https://github.com/hanktsui96/being-bridge/archive/refs/tags/v0.3.1.zip) · [下載原始碼 tar.gz](https://github.com/hanktsui96/being-bridge/archive/refs/tags/v0.3.1.tar.gz) · **[繁中安裝說明](https://github.com/hanktsui96/being-bridge/blob/v0.3.1/docs/M1.md#從原始碼建置)**
 
