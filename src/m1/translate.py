@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 import re
+import socket
 import time
 
 if __package__:
@@ -19,10 +20,17 @@ SYSTEM_MESSAGE = """你是現場字幕譯者。將使用者提供的一段原語
 粵語口語譯成相同意思的書面中文；已是書面中文則保留原意和資訊。
 精確保留數字、單位、否定、條件、專名和改口更正。不確定類別時保留原文的通稱與歧義，不自行指定用途或種類。
 原文若有阿拉伯數字，保留數字寫法。
-不要加來源標籤、解釋、推測或沒有說出的內容。只在 translation 欄位給出本句譯文。"""
+不要加來源標籤、解釋、推測或沒有說出的內容。中英混用時，外文詞若意思不明，須原樣保留，不得自行推測情境。只輸出 {"translation":"譯文"}。"""
 
 
-def _ollama(path, payload=None, read=None, timeout=60):
+class LocalServiceTimeout(RuntimeError):
+    """本機服務逾時，下一次翻譯前要重新核對模型。"""
+
+
+def _ollama(path, payload=None, read=None, timeout=None):
+    # 這是單次網路讀取的等待上限。持續出字時允許長句完成。
+    if timeout is None:
+        timeout = 4 if read is not None else 12
     # 固定數字回環位址，HTTPConnection 不使用環境代理、不跟隨重新導向。
     port = int(os.environ.get("BEING_BRIDGE_OLLAMA_PORT", "11434"))
     if not 0 < port < 65536:
@@ -39,6 +47,8 @@ def _ollama(path, payload=None, read=None, timeout=60):
         if not isinstance(value, dict):
             raise ValueError()
         return value
+    except (TimeoutError, socket.timeout) as exc:
+        raise LocalServiceTimeout("本機翻譯服務回應逾時，已保留原文。") from exc
     except (OSError, http.client.HTTPException) as exc:
         raise RuntimeError(f"無法連線或讀取本機 Ollama（127.0.0.1:{port}）。") from exc
     except ValueError:
@@ -68,7 +78,8 @@ def _stream_result(response, on_partial):
         if prefix:
             try:
                 text, _ = decoder.raw_decode(prefix[1] + '"')
-                if text.strip() and text != previous:
+                # 先等到引號內有內容再送第一個片段。保留原文和完整回傳的標點。
+                if text.strip().strip('"\'“”‘’「」『』«»').strip() and text != previous:
                     on_partial(*script_variants(text))
                     previous = text
                     last_update = now
@@ -111,7 +122,7 @@ class Translator:
             "options": {"temperature": 0, "num_ctx": 4096, "num_predict": 512},
         }, read=(lambda response: _stream_result(response, on_partial)) if on_partial else None)
         if not response.get("done") or response.get("done_reason") != "stop":
-            raise RuntimeError("本機翻譯未完成，請保留原文。")
+            raise RuntimeError("本機翻譯未完成。")
         try:
             translation = json.loads(response["message"]["content"])["translation"]
             if not isinstance(translation, str) or not translation.strip():

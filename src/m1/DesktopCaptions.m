@@ -3,11 +3,7 @@
 static const CGFloat insetX = 22, insetY = 12;
 static CGFloat lineHeight(CGFloat size) { return ceil(size * 1.42); }
 static CGFloat slotFont(BOOL original, NSUInteger slot, CGFloat size) { return original && !slot ? size * .84 : size; }
-static NSUInteger rowsPerSlot(NSUInteger lanes) { return lanes == 1 ? 2 : 1; }
-static NSUInteger liveRows(BOOL original, NSUInteger slot, NSUInteger lanes) {
-    if (original && slot == 0) return 1;
-    return rowsPerSlot(lanes - (original ? 1 : 0));
-}
+static const NSUInteger captionRows = 2;
 
 static CGFloat baseWidth(NSRect available) { return MIN(980, floor(NSWidth(available) * .84)); }
 
@@ -99,12 +95,8 @@ static CGFloat baseWidth(NSRect available) { return MIN(980, floor(NSWidth(avail
     NSColor *ink = [NSColor colorWithWhite:(line.provisional || previous) ? .88 : 1 alpha:1];
     NSDictionary *attributes = @{NSFontAttributeName:[NSFont systemFontOfSize:size weight:NSFontWeightSemibold],
         NSForegroundColorAttributeName:ink, NSStrokeColorAttributeName:[NSColor colorWithWhite:.04 alpha:.94],
-        NSStrokeWidthAttributeName:@(6), NSShadowAttributeName:shadow, NSParagraphStyleAttributeName:style};
+        NSStrokeWidthAttributeName:@(6), NSShadowAttributeName:shadow, NSParagraphStyleAttributeName:[style copy]};
     NSTextStorage *storage = [[NSTextStorage alloc] initWithString:text attributes:attributes];
-    CGFloat fade = (NSProcessInfo.processInfo.systemUptime - line.lastReveal) / .09;
-    if (fade < 1 && line.newestRange.length)
-        [storage addAttribute:NSForegroundColorAttributeName value:[ink colorWithAlphaComponent:.65 + .35 * MAX(0, fade)]
-                        range:line.newestRange];
     NSLayoutManager *layout = [NSLayoutManager new];
     NSTextContainer *container = [[NSTextContainer alloc] initWithSize:NSMakeSize(slot.size.width, CGFLOAT_MAX)];
     container.lineFragmentPadding = 0;
@@ -112,7 +104,16 @@ static CGFloat baseWidth(NSRect available) { return MIN(980, floor(NSWidth(avail
     [storage addLayoutManager:layout];
     NSRange glyphs = [layout glyphRangeForTextContainer:container];
     if (!glyphs.length) return;
-    // 保留最後兩行時，剛換行的幾個字仍接在上一行之後。
+    // 長句先在固定欄位內重新排版，避免整句出現時只讀得到後半段。
+    CGFloat minimumSize = MAX(12, round(self.size * (previous ? .55 : .60)));
+    while (size > minimumSize && NSHeight([layout usedRectForTextContainer:container]) > NSHeight(slot) + .5) {
+        size = MAX(minimumSize, floor(size * .90));
+        style.minimumLineHeight = style.maximumLineHeight = lineHeight(size);
+        [storage addAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:size weight:NSFontWeightSemibold],
+                                 NSParagraphStyleAttributeName:[style copy]} range:NSMakeRange(0, text.length)];
+        glyphs = [layout glyphRangeForTextContainer:container];
+    }
+    rows = MAX(rows, (NSUInteger)floor(NSHeight(slot) / lineHeight(size)));
     NSUInteger firstGlyph = NSMaxRange(glyphs), count = 0;
     NSRect firstRect = NSZeroRect;
     while (firstGlyph > glyphs.location && count < rows) {
@@ -136,9 +137,9 @@ static CGFloat baseWidth(NSRect available) { return MIN(980, floor(NSWidth(avail
 
 - (CGFloat)layoutHeight {
     CGFloat height = 2 * insetY + (self.owner.notice.length ? 28 : 0);
-    height += self.previous.count * (rowsPerSlot(self.previous.count) * lineHeight(round(self.size * .84)) + 3);
+    height += self.previous.count * (captionRows * lineHeight(round(self.size * .84)) + 3);
     for (NSUInteger i = 0; i < self.lines.count; i++)
-        height += liveRows(self.original, i, self.lines.count) * lineHeight(slotFont(self.original, i, self.size)) + 3;
+        height += captionRows * lineHeight(slotFont(self.original, i, self.size)) + 3;
     return height;
 }
 
@@ -147,9 +148,20 @@ static CGFloat baseWidth(NSRect available) { return MIN(980, floor(NSWidth(avail
     [NSColor.clearColor setFill];
     NSRectFillUsingOperation(dirty, NSCompositingOperationCopy);
     if (self.owner.positioning || self.owner.framed) {
-        NSBezierPath *box = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 2, 2) xRadius:12 yRadius:12];
-        [[NSColor colorWithWhite:.06 alpha:self.owner.framed ? .16 : .70] setFill]; [box fill];
-        [[NSColor colorWithWhite:1 alpha:.55] setStroke]; [box stroke];
+        NSBezierPath *box = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 2, 2) xRadius:18 yRadius:18];
+        BOOL highContrast = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast;
+        CGFloat opacity = self.owner.positioning ? .72 : (highContrast ? .58 : .24);
+        NSColor *tint = [NSColor colorWithSRGBRed:.035 green:.05 blue:.09 alpha:opacity];
+        NSGradient *shade = [[NSGradient alloc] initWithStartingColor:tint
+            endingColor:[tint colorWithAlphaComponent:opacity + .11]];
+        [shade drawInBezierPath:box angle:90];
+        [[NSColor colorWithWhite:1 alpha:highContrast ? .7 : .32] setStroke];
+        [box stroke];
+        if (self.owner.framed) {
+            NSRect grip = NSMakeRect(NSMidX(self.bounds) - 15, 7, 30, 3);
+            [[NSColor colorWithWhite:1 alpha:.43] setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:grip xRadius:1.5 yRadius:1.5] fill];
+        }
     }
     if (self.owner.framed) {
         NSPoint corner = NSMakePoint(NSMaxX(self.bounds) - 9, NSMaxY(self.bounds) - 9);
@@ -180,12 +192,12 @@ static CGFloat baseWidth(NSRect available) { return MIN(980, floor(NSWidth(avail
         CGFloat width = MIN(textWidth, ceil([notice sizeWithAttributes:attributes].width) + 20);
         NSRect badge = NSMakeRect(insetX, top, width, 24);
         [[NSColor colorWithWhite:.07 alpha:.90] setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:badge xRadius:6 yRadius:6] fill];
+        [[NSBezierPath bezierPathWithRoundedRect:badge xRadius:12 yRadius:12] fill];
         [notice drawInRect:NSInsetRect(badge, 10, 2) withAttributes:attributes];
         top += 28;
     }
     CGFloat priorSize = round(self.size * .84);
-    NSUInteger priorRows = rowsPerSlot(self.previous.count);
+    NSUInteger priorRows = captionRows;
     for (CaptionLine *line in self.previous) {
         NSRect slot = NSMakeRect(insetX, top, textWidth, priorRows * lineHeight(priorSize));
         [self drawLine:line inSlot:slot size:priorSize rows:priorRows previous:YES];
@@ -193,7 +205,7 @@ static CGFloat baseWidth(NSRect available) { return MIN(980, floor(NSWidth(avail
     }
     for (NSUInteger i = 0; i < self.lines.count; i++) {
         CGFloat size = slotFont(self.original, i, self.size);
-        NSUInteger rows = liveRows(self.original, i, self.lines.count);
+        NSUInteger rows = captionRows;
         NSRect slot = NSMakeRect(insetX, top, textWidth, rows * lineHeight(size));
         [self drawLine:self.lines[i] inSlot:slot size:size rows:rows previous:NO];
         top = NSMaxY(slot) + 3;

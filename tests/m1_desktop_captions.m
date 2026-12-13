@@ -104,6 +104,39 @@ static NSUInteger countInk(NSView *view) {
     return count;
 }
 
+static void checkWorkspace(CaptionOverlay *ui, NSPanel *panel) {
+    NSView *surface = [ui valueForKey:@"workspace"];
+    NSButton *clear = [ui valueForKey:@"clearButton"], *start = [ui valueForKey:@"toggle"];
+    NSScrollView *scroll = [ui valueForKey:@"scroll"];
+    NSView *settings = [ui valueForKey:@"settingsButton"];
+    NSPopover *popover = [ui valueForKey:@"preferences"];
+    NSSwitch *verify = [ui valueForKey:@"verify"];
+    check([settings window] == panel && [verify isDescendantOf:popover.contentViewController.view] &&
+          verify.state == NSControlStateValueOn, "settings live in toolbar and default review is on");
+    check(!clear.enabled && scroll.hidden && [[ui valueForKey:@"pause"] isHidden], "only relevant actions before capture");
+    NSSize initial = panel.frame.size;
+    NSPopUpButton *scope = [ui valueForKey:@"scope"];
+    [panel setContentSize:panel.contentMinSize];
+    [scope selectItemAtIndex:1]; [ui changeScope:scope];
+    for (NSAppearanceName name in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
+        panel.appearance = [NSAppearance appearanceNamed:name];
+        [panel.contentView layoutSubtreeIfNeeded];
+        NSView *picker = [ui valueForKey:@"sourcePicker"];
+        NSRect pick = [picker convertRect:picker.bounds toView:surface];
+        NSRect button = [start convertRect:start.bounds toView:panel.contentView];
+        check(!picker.hidden && NSContainsRect(surface.bounds, pick) && NSWidth(pick) > 150 &&
+              NSContainsRect(panel.contentView.bounds, button), "compact source picker and start fit in light/dark");
+    }
+    panel.appearance = nil;
+    [scope selectItemAtIndex:0]; [ui changeScope:scope];
+    [panel setFrame:NSMakeRect(NSMinX(panel.frame), NSMinY(panel.frame), initial.width, initial.height) display:YES];
+    event(ui, 0, @"final", @{@"source":@"Testing.", @"traditional":@"測試。"});
+    check(clear.enabled && !scroll.hidden, "first fragment replaces welcome view");
+    [ui clear:nil];
+    check(!clear.enabled && scroll.hidden, "clear returns to welcome view");
+    puts("PASS native settings, compact layout in light and dark, transcript and idle states");
+}
+
 static void checkFramed(CaptionOverlay *ui, DesktopCaptions *desktop) {
     NSPanel *p = desktop.panel;
     NSSegmentedControl *mode = [ui valueForKey:@"desktopMode"];
@@ -146,16 +179,17 @@ static void checkFramed(CaptionOverlay *ui, DesktopCaptions *desktop) {
 }
 
 static void checkReading(CaptionOverlay *ui, NSPanel *p, NSString *executable) {
-    NSButton *source = [ui valueForKey:@"showSource"], *keep = [ui valueForKey:@"keepPrevious"];
+    NSSwitch *source = [ui valueForKey:@"showSource"], *keep = [ui valueForKey:@"keepPrevious"];
     NSSegmentedControl *variant = [ui valueForKey:@"variants"];
     source.state = NSControlStateValueOn;
     variant.selectedSegment = 0;
     [ui redraw:variant];
     event(ui, 100, @"final", @{@"source":@"Seven, not eleven.", @"traditional":@"七點，不是十一點。"});
     runFor(.055);
+    NSString *shown = value(p);
     event(ui, 101, @"original", @{@"source":@"Stay here."});
     double start = NSProcessInfo.processInfo.systemUptime;
-    check([value(p) hasPrefix:@"七點，不是十一點。\nStay"], "a new source after 55ms preserves the complete preceding ending");
+    check([value(p) isEqual:shown], "a new source cannot displace the preceding sentence before the pair is ready");
     event(ui, 102, @"original", @{@"source":@"Next sentence."});
     event(ui, 101, @"final", @{@"traditional":@"請留下，不要離開。", @"simplified":@"请留下，不要离开。"});
     event(ui, 102, @"final", @{@"traditional":@"現在七點。", @"simplified":@"现在七点。"});
@@ -232,10 +266,56 @@ static void checkReading(CaptionOverlay *ui, NSPanel *p, NSString *executable) {
     while ([ui valueForKey:@"worker"] && NSProcessInfo.processInfo.systemUptime < timeout) runFor(.02);
 }
 
+static NSTask *stallCheck(CaptionOverlay *ui) {
+    [ui setValue:NSProcessInfo.processInfo.arguments.firstObject forKey:@"pythonPath"];
+    [ui setValue:@"--fixture-stall/live.py" forKey:@"scriptPath"];
+    [ui checkEnvironment:nil];
+    [ui checkEnvironment:nil];
+    NSSet *tasks = [ui valueForKey:@"startupChecks"];
+    check(tasks.count == 1 && ![[ui valueForKey:@"health"] isEnabled], "only one preflight at a time");
+    NSTask *task = tasks.anyObject;
+    double deadline = NSProcessInfo.processInfo.systemUptime + 3;
+    while (!task.running && NSProcessInfo.processInfo.systemUptime < deadline) runFor(.02);
+    check(task.running, "slow preflight starts");
+    return task;
+}
+
+static void checkRecovery(CaptionOverlay *ui, NSTask *stalled) {
+    NSButton *health = [ui valueForKey:@"health"];
+    double deadline = NSProcessInfo.processInfo.systemUptime + 3;
+    while ((!health.enabled || stalled.running) && NSProcessInfo.processInfo.systemUptime < deadline) runFor(.02);
+    check([health.title isEqual:@"檢查逾時"] && health.enabled && [health.toolTip containsString:@"工作碟"] &&
+          !stalled.running, "timeout ends blocked check and restores retry");
+    [ui setValue:@"--fixture-ready/live.py" forKey:@"scriptPath"];
+    [ui checkEnvironment:nil];
+    deadline = NSProcessInfo.processInfo.systemUptime + 3;
+    while (!health.enabled && NSProcessInfo.processInfo.systemUptime < deadline) runFor(.02);
+    check(health.enabled && [health.title isEqual:@"環境已就緒"], "retry delivers fresh result");
+    NSTask *pending = stallCheck(ui);
+    runFor(.12);
+    check([ui applicationShouldTerminate:NSApp] == NSTerminateNow, "pending check does not hold up closing");
+    deadline = NSProcessInfo.processInfo.systemUptime + 3;
+    while (pending.running && NSProcessInfo.processInfo.systemUptime < deadline) runFor(.02);
+    check(!pending.running && ![[ui valueForKey:@"startupChecks"] count], "no startup task survives quit");
+    puts("PASS startup timeout, retry, duplicate suppression and quit cleanup");
+}
+
 int main(int argc, const char *argv[]) { @autoreleasepool {
+    if (argc == 3 && !strcmp(argv[1], "-B")) {
+        if (!strcmp(argv[2], "--fixture-stall/preflight.py")) {
+            [NSThread sleepForTimeInterval:45];
+            return 1;
+        }
+        if (!strcmp(argv[2], "--fixture-error/preflight.py")) return 1;
+        if (!strcmp(argv[2], "--fixture-ready/preflight.py")) {
+            puts("{\"ok\":true,\"details\":[\"ready\"]}");
+            return 0;
+        }
+    }
     if (argc > 2 && (!strcmp(argv[2], "--fixture-stream") || !strcmp(argv[2], "--fixture-pause"))) {
         NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
-        if (![args containsObject:@"--system-audio"] || [args containsObject:@"--pid"]) return 64;
+        if (![args containsObject:@"--system-audio"] || [args containsObject:@"--pid"] ||
+            [args containsObject:@"--simultaneous"] || [args containsObject:@"--sentences"]) return 64;
         puts("{\"event\":\"caption\",\"id\":1,\"phase\":\"final\",\"source\":\"Last, not nine.\",\"traditional\":\"最後一句，不是九點。\",\"simplified\":\"最后一句，不是九点。\"}");
         fflush(stdout);
         if (!strcmp(argv[2], "--fixture-pause")) [NSThread sleepForTimeInterval:8];
@@ -243,6 +323,16 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     }
     NSApplication *app = NSApplication.sharedApplication;
     [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    if (argc == 2 && (!strcmp(argv[1], "--check-ready") || !strcmp(argv[1], "--check-failed"))) {
+        NSString *fixture = !strcmp(argv[1], "--check-ready") ? @"--fixture-ready/live.py" : @"--fixture-error/live.py";
+        NSString *binary = NSProcessInfo.processInfo.arguments.firstObject;
+        __attribute__((objc_precise_lifetime)) CaptionOverlay *delegate =
+            [[CaptionOverlay alloc] initWithArguments:@[binary, binary, fixture, @"unused"]];
+        delegate.environmentCheckOnly = YES;
+        app.delegate = delegate;
+        [app run];
+        return 0;
+    }
     BOOL offscreen = argc == 2 && !strcmp(argv[1], "--offscreen");
     if (!offscreen && !NSScreen.screens.count) {
         fputs("No desktop display is available. Use --offscreen for a 1440 x 900 test surface.\n", stderr);
@@ -254,6 +344,11 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     CaptionOverlay *ui = [[CaptionOverlay alloc] initWithArguments:@[@"test", @"/usr/bin/false", @"/dev/null", @"/usr/bin/false"]];
     [ui applicationDidFinishLaunching:[NSNotification notificationWithName:NSApplicationDidFinishLaunchingNotification object:app]];
     NSPanel *main = [ui valueForKey:@"panel"];
+    checkWorkspace(ui, main);
+    double initialDeadline = NSProcessInfo.processInfo.systemUptime + 3;
+    while ([[ui valueForKey:@"startupChecks"] count] && NSProcessInfo.processInfo.systemUptime < initialDeadline) runFor(.02);
+    check([[[ui valueForKey:@"health"] title] isEqual:@"檢查環境"], "failed startup check is recoverable");
+    NSTask *stalled = stallCheck(ui);
     DesktopCaptions *desktop = [ui valueForKey:@"desktop"];
     if (offscreen) {
         DesktopCaptions *fixture = [FixtureDisplayCaptions new];
@@ -263,36 +358,52 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         puts("Offscreen AppKit display fixture: 1440 x 900");
     }
     NSPanel *p = desktop.panel;
-    NSButton *on = [ui valueForKey:@"desktopSwitch"], *move = [ui valueForKey:@"moveDesktop"];
+    NSSwitch *on = [ui valueForKey:@"desktopSwitch"];
+    NSButton *move = [ui valueForKey:@"moveDesktop"];
     NSSegmentedControl *variant = [ui valueForKey:@"variants"];
     NSTextView *history = [ui valueForKey:@"transcript"];
     check(!p.visible && !move.enabled, "overlay starts off");
-    [(NSButton *)[ui valueForKey:@"keepPrevious"] setState:NSControlStateValueOn];
+    [(NSSwitch *)[ui valueForKey:@"keepPrevious"] setState:NSControlStateValueOn];
     on.state = NSControlStateValueOn; [ui toggleDesktop:on];
     check(p.visible && main.hidesOnDeactivate && !p.opaque && p.ignoresMouseEvents && p.level > NSFloatingWindowLevel,
           "separate transparent click-through panel");
     NSRect frame = p.frame;
     NSRect chineseSlot = NSMakeRect(0, NSHeight(p.contentView.bounds) - 92, NSWidth(p.contentView.bounds), 92);
     NSData *empty = snapshot(p.contentView, chineseSlot);
+    event(ui, 1, @"draft", @{@"source":@"We meet at nine."});
+    check(!history.string.length && [snapshot(p.contentView, chineseSlot) isEqual:empty],
+          "a bare source cannot displace the previous pair");
+    event(ui, 1, @"draft", @{@"source":@"We meet at nine.", @"traditional":@"九", @"simplified":@"九", @"partial":@YES});
+    check([value(p) hasSuffix:@"\n九"] && [history.string containsString:@"\n九"],
+          "show the first streamed Chinese with no sentence or stable-phrase wait");
+    event(ui, 1, @"draft", @{@"source":@"We meet at nine.", @"traditional":@"九點見", @"simplified":@"九点见", @"partial":@YES});
+    check([value(p) hasSuffix:@"\n九點見"], "stream continues immediately");
     event(ui, 1, @"draft", @{@"source":@"We meet at nine.", @"traditional":@"九點見。", @"simplified":@"九点见。"});
-    if (!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion)
-        check([value(p) isEqual:@"We\n九"] && [history.string containsString:@"We\n九"], "first UI frame in both views");
-    runFor(.55);
-    check([value(p) isEqual:@"We meet at nine.\n九點見。"], "draft fully readable");
-    NSData *before = snapshot(p.contentView, chineseSlot);
-    check(![before isEqual:empty], "pixel comparison includes painted Chinese text");
+    NSString *firstPair = @"We meet at nine.\n九點見。";
+    check([value(p) isEqual:firstPair] && [history.string containsString:firstPair], "first draft translation");
+    NSData *unchanged = snapshot(p.contentView, chineseSlot);
+    event(ui, 1, @"draft", @{@"source":@"We meet at seven."});
+    event(ui, 1, @"draft", @{@"source":@"We meet at seven.", @"traditional":@"七", @"simplified":@"七", @"partial":@YES});
+    check([value(p) isEqual:firstPair] && [snapshot(p.contentView, chineseSlot) isEqual:unchanged],
+          "different source with a restarting stream cannot blank or replay the line");
     NSString *revised = [@"The meeting is at seven, not nine. " stringByPaddingToLength:235
                                    withString:@" We meet at seven, not nine." startingAtIndex:0];
     event(ui, 1, @"original", @{@"source":revised});
-    runFor(.55);
-    check(![value(p) containsString:@"九點見。"] && [value(p) containsString:@"暫譯修訂中"] &&
-          ![history.string containsString:@"九點見。"] && NSEqualPoints(frame.origin, p.frame.origin),
-          "source correction immediately retracts old time, with a revision notice");
     event(ui, 1, @"translating", @{@"traditional":@"七點", @"simplified":@"七点", @"partial":@YES});
-    check(![value(p) containsString:@"九點見。"] && [history.string containsString:@"暫譯"], "no stale number during retranslation");
+    event(ui, 1, @"draft", @{@"source":@"Stale", @"traditional":@"舊譯", @"simplified":@"旧译"});
+    check([history.string containsString:firstPair] && NSEqualRects(frame, p.frame) &&
+          [snapshot(p.contentView, chineseSlot) isEqual:unchanged], "no stale draft or blank between translations");
     event(ui, 1, @"final", @{@"traditional":@"七點見，不是九點。", @"simplified":@"七点见，不是九点。"});
+    NSString *pair = [revised stringByAppendingString:@"\n七點見，不是九點。"];
+    check([value(p) isEqual:pair] && [history.string containsString:pair], "confirmed translation replaces its own draft in place");
+    NSData *before = snapshot(p.contentView, chineseSlot);
+    check(![before isEqual:empty], "pixel comparison includes painted Chinese text");
+    event(ui, 1, @"draft", @{@"source":@"stale"});
+    event(ui, 1, @"final", @{@"source":@"stale", @"traditional":@"九點見。"});
+    event(ui, 2, @"draft", @{@"source":@"Just another fragment."});
     runFor(.55);
-    check([value(p) hasSuffix:@"七點見，不是九點。"] && [history.string containsString:revised], "correct final and full history");
+    check([value(p) isEqual:pair] && [history.string containsString:pair] && [snapshot(p.contentView, chineseSlot) isEqual:before],
+          "late edits and the next draft leave the displayed pixels unchanged");
     variant.selectedSegment = 2; [ui redraw:variant];
     check([value(p) hasSuffix:@"七點見，不是九點。\n七点见，不是九点。"], "three lanes");
     [ui moveDesktop:move];
@@ -308,12 +419,12 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     event(ui, 2, @"draft", @{@"source":@"A new sentence."});
     event(ui, 1, @"review", @{@"review":@"different", @"alternate":@"old review"});
     check([value(p) containsString:@"七點見，不是九點。"] && ![value(p) containsString:@"old review"] &&
-          [history.string containsString:@"old review"], "late review only updates history");
+          ![history.string containsString:@"old review"], "review diagnostics never enter either caption surface");
     event(ui, 2, @"retracted", @{});
     event(ui, 2, @"final", @{@"traditional":@"不應出現"});
     check(![value(p) containsString:@"A new"] && ![value(p) containsString:@"不應出現"] &&
           [value(p) containsString:@"不是九點"], "withdrawn caption stays gone while preceding final remains");
-    NSButton *source = [ui valueForKey:@"showSource"];
+    NSSwitch *source = [ui valueForKey:@"showSource"];
     source.state = NSControlStateValueOff; [ui redraw:source];
     event(ui, 3, @"translation_skipped", @{@"source":@"Keep this source."});
     runFor(.5);
@@ -333,20 +444,105 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     CGFloat y = [ui topOfCharacter:place] + 4;
     [scroll.contentView scrollToPoint:NSMakePoint(0, y)];
     [scroll reflectScrolledClipView:scroll.contentView];
-    event(ui, 7, @"review", @{@"review":@"different", @"alternate":@"A correction to an earlier cue."});
+    NSButton *jump = [ui valueForKey:@"backToLive"];
+    check(!jump.hidden && [jump.title isEqual:@"回到即時"], "scroll back immediately offers a live return");
+    event(ui, 7, @"final", @{@"traditional":@"修訂先前段落\n第二行\n第三行"});
     event(ui, 64, @"original", @{@"source":@"next"});
+    check(![history.string containsString:@"修訂先前"] && ![history.string containsString:@"next"], "no repeat or partial in history");
     NSUInteger newPlace = [history.string rangeOfString:reading].location;
     check(newPlace != NSNotFound && fabs(scroll.contentView.bounds.origin.y - [ui topOfCharacter:newPlace] - 4) <= 1,
-          "history reading anchor survives an earlier review and oldest cue eviction");
+          "pending and duplicate events keep the reading anchor");
+    history.selectedRange = NSMakeRange(newPlace, reading.length);
+    [jump performClick:nil];
+    runFor(.08);
+    check(jump.hidden && history.selectedRange.length == 0 &&
+          NSMaxY(scroll.documentVisibleRect) >= NSHeight(history.frame) - 2, "return clears selection and reaches end");
+    NSString *lengthy = [@"一段很長的測試內容" stringByPaddingToLength:265 withString:@"字幕換行仍然跟隨" startingAtIndex:0];
+    event(ui, 64, @"translating", @{@"source":@"obsolete", @"traditional":lengthy, @"simplified":lengthy, @"partial":@YES});
+    check(![history.string containsString:lengthy], "translation for obsolete original dropped");
+    event(ui, 64, @"translating", @{@"source":@"next", @"traditional":lengthy, @"simplified":lengthy, @"partial":@YES});
+    runFor(.25);
+    check(jump.hidden && [history.string containsString:lengthy] && NSMaxY(scroll.documentVisibleRect) >= NSHeight(history.frame) - 2,
+          "return keeps following streamed translation before the final");
+    event(ui, 64, @"final", @{@"traditional":lengthy});
+    event(ui, 65, @"final", @{@"traditional":@"下一句即時字幕"});
+    runFor(.35);
+    check(jump.hidden && NSMaxY(scroll.documentVisibleRect) >= NSHeight(history.frame) - 2 &&
+          [history.string containsString:@"下一句即時字幕"], "subsequent final and new sentence follow live");
+    [scroll.contentView scrollToPoint:NSMakePoint(0, 30)];
+    check(!jump.hidden, "second scroll enters history");
+    event(ui, 67, @"final", @{@"traditional":@"新結尾", @"simplified":@"新结尾"});
+    NSString *live = [value(p) copy];
+    event(ui, 66, @"final", @{@"traditional":@"補到的前句", @"simplified":@"补到的前句"});
+    check([value(p) isEqual:live] && !jump.hidden &&
+          [history.string rangeOfString:@"補到的前句"].location < [history.string rangeOfString:@"新結尾"].location,
+          "a late prior final is inserted before the new sentence without a live rewind");
+    [jump performClick:nil]; runFor(.08);
+    event(ui, 68, @"original", @{@"source":@"pending before clear"});
     [ui clear:nil];
-    event(ui, 70, @"final", @{@"source":@"Seven.", @"traditional":@"七點。"});
-    event(ui, 70, @"review", @{@"review":@"different", @"alternate":@"Eleven.", @"message":@"請核對數字表記"});
-    check([value(p) containsString:@"請核對數字表記"] && ![value(p) containsString:@"Eleven."],
-          "review notice on desktop without replacing primary translation");
+    event(ui, 68, @"final", @{@"traditional":@"不應重現"});
+    check(!history.string.length, "clear also discards pending cues");
+    for (int n = 69; n < 90; ++n) {
+        NSString *text = [NSString stringWithFormat:@"測試 %d", n];
+        event(ui, n, @"final", @{@"traditional":text, @"simplified":text});
+    }
+    [scroll.contentView scrollToPoint:NSMakePoint(0, 30)];
+    [scroll.contentView scrollToPoint:NSMakePoint(0, NSHeight(history.frame) - NSHeight(scroll.contentView.bounds))];
+    check(jump.hidden, "scrolling back down also resumes automatic following");
+    history.selectedRange = NSMakeRange(4,2);
+    check(!jump.hidden, "selection pauses follow and offers return");
     [ui clear:nil];
-    check(![value(p) containsString:@"請核對"], "clear review notice");
+    event(ui, 91, @"final", @{@"source":@"Seven.", @"traditional":@"七點。"});
+    event(ui, 91, @"review", @{@"review":@"different", @"alternate":@"Eleven.", @"message":@"請核對數字表記"});
+    runFor(.35);
+    check(![value(p) containsString:@"請核對"] && ![history.string containsString:@"請核對"] &&
+          ![history.string containsString:@"Eleven."] && [history.string containsString:@"七點。"],
+          "no reading task or alternate transcript in history or desktop");
+    [ui clear:nil];
+    check(jump.hidden, "clear resets live state");
+    puts("PASS native scroll-back, anchor, return button, wrapping, selection and automatic following");
+    source.state = NSControlStateValueOn;
+    variant.selectedSegment = 2; [ui redraw:variant];
+    NSDictionary *start = @{@"source":@"We have enough time", @"traditional":@"我們有足夠的時間", @"simplified":@"我们有足够的时间"};
+    event(ui, 92, @"progress", start);
+    NSString *first = [value(p) copy];
+    check([first isEqual:@"We have enough time\n我們有足夠的時間\n我们有足够的时间"] &&
+          [history.string containsString:first], "first phrase appears before any original or final");
+    NSRect phraseFrame = p.frame;
+    NSData *painted = snapshot(p.contentView, p.contentView.bounds);
+    event(ui, 92, @"progress", @{@"source":@"We have enough time to go", @"traditional":@"時間足夠", @"simplified":@"时间足够"});
+    event(ui, 92, @"draft", @{@"source":@"Do not display."});
+    check([value(p) isEqual:first] && [snapshot(p.contentView, p.contentView.bounds) isEqual:painted],
+          "incompatible progress cannot repaint visible pixels");
+    NSDictionary *next = @{@"source":@"We have enough time to finish", @"traditional":@"我們有足夠的時間完成",
+                            @"simplified":@"我们有足够的时间完成"};
+    event(ui, 92, @"progress", next);
+    NSString *longer = [value(p) copy];
+    check([longer containsString:@"我們有足夠的時間完成"] && [history.string containsString:longer] &&
+          NSEqualRects(phraseFrame,p.frame) && [[ui valueForKey:@"order"] count] == 1,
+          "append in both views without adding a new cue or moving the panel");
+    event(ui, 92, @"progress", start);
+    event(ui, 92, @"original", @{@"source":@"We have enough time to finish it."});
+    event(ui, 92, @"progress", @{@"source":@"We have enough time to finish late", @"traditional":@"我們有足夠的時間完成錯誤",
+                                 @"simplified":@"我们有足够的时间完成错误"});
+    check([value(p) isEqual:longer] && [history.string containsString:longer], "original confirmation cannot blank the prefix");
+    event(ui, 92, @"final", @{@"traditional":@"我們有足夠的時間完成它。", @"simplified":@"我们有足够的时间完成它。"});
+    event(ui, 92, @"progress", start);
+    check([value(p) containsString:@"我們有足夠的時間完成它。"] && [history.string containsString:value(p)] &&
+          [[ui valueForKey:@"order"] count] == 1, "single final survives late progress");
+    event(ui, 93, @"progress", start);
+    event(ui, 93, @"final", @{@"source":@"Time ran out.", @"traditional":@"時間到了。", @"simplified":@"时间到了。"});
+    check([value(p) hasSuffix:@"時間到了。\n时间到了。"] && [history.string containsString:@"時間到了。"],
+          "a genuine correction commits once with both scripts");
+    event(ui, 94, @"progress", start);
+    event(ui, 94, @"retracted", @{});
+    event(ui, 94, @"progress", start);
+    check(![history.string containsString:@"We have enough time\n"], "withdrawn preview does not return");
+    [ui clear:nil];
+    puts("PASS simultaneous paired preview, extension, pixels, correction, cancellation and no stale repaint");
     checkReading(ui, p, NSProcessInfo.processInfo.arguments.firstObject);
     on.state = NSControlStateValueOff; [ui toggleDesktop:on];
     check(!p.visible && !main.hidesOnDeactivate, "toggle off restores controls");
-    puts("PASS native progressive display, fixed glyph position, retranslation, variants, dragging, expiry and lifecycle");
+    checkRecovery(ui, stalled);
+    puts("PASS immediate streaming, in-place revision, stable glyphs, variants, dragging, expiry and lifecycle");
 } return 0; }

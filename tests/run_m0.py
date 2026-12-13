@@ -1,4 +1,5 @@
 """在 Mac 預設輸出量測同一個測試播放器，保留技術數字與系統設定回讀。"""
+import argparse
 import datetime
 import fcntl
 import json
@@ -215,6 +216,11 @@ def experiment(work, log):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--playback", action="store_true", help="執行會播放聲音並切換系統音量的真機測試")
+    if not parser.parse_args().playback:
+        parser.error("這項測試會播放聲音及切換系統音量，需要明確指定 --playback。"
+                     "無聲辨識測試請使用 tests/run_m1.py --quick --dense --asr auto。")
     try:
         work = prepared_work_dir(ROOT, "m0")
     except ValueError as exc:

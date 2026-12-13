@@ -8,8 +8,8 @@
     <key>CFBundleName</key><string>Being Bridge</string>
     <key>CFBundleDisplayName</key><string>Being Bridge</string>
     <key>CFBundleIconFile</key><string>BeingBridge.icns</string>
-    <key>CFBundleShortVersionString</key><string>0.5.0</string>
-    <key>CFBundleVersion</key><string>8</string>
+    <key>CFBundleShortVersionString</key><string>0.5.7</string>
+    <key>CFBundleVersion</key><string>17</string>
     <key>CFBundleDevelopmentRegion</key><string>zh-Hant</string>
     <key>LSMinimumSystemVersion</key><string>14.2</string>
     <key>NSHighResolutionCapable</key><true/>

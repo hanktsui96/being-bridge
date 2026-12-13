@@ -20,7 +20,8 @@ static id attr(id node, CFStringRef key) {
 
 static id find(id node, NSString *role, NSString *label) {
     if ([attr(node, kAXRoleAttribute) isEqual:role] &&
-        ([attr(node, kAXValueAttribute) isEqual:label] || [attr(node, kAXTitleAttribute) isEqual:label])) return node;
+        ([attr(node, kAXValueAttribute) isEqual:label] || [attr(node, kAXTitleAttribute) isEqual:label] ||
+         [attr(node, kAXDescriptionAttribute) isEqual:label])) return node;
     for (id child in attr(node, kAXChildrenAttribute)) {
         id match = find(child, role, label);
         if (match) return match;
@@ -66,6 +67,74 @@ static BOOL exited(NSRunningApplication *app) {
     return app.terminated || (kill(app.processIdentifier, 0) == -1 && errno == ESRCH);
 }
 
+// 只讀本視窗的語言選單。用代碼後綴辨認完整版，避免系統使用不同的本地化名稱。
+static NSString *menuLabel(id item) {
+    for (NSString *key in @[@"AXTitle", @"AXValue", @"AXDescription"]) {
+        id value = attr(item, (__bridge CFStringRef)key);
+        if ([value isKindOfClass:NSString.class] && [value length]) return value;
+    }
+    return @"";
+}
+
+static void languageItems(id node, NSMutableArray *items) {
+    if ([attr(node, kAXRoleAttribute) isEqual:@"AXMenuItem"]) {
+        [items addObject:node];
+        return;
+    }
+    for (id child in attr(node, kAXChildrenAttribute)) languageItems(child, items);
+}
+
+static BOOL checkLanguageMenu(id application, NSString *title) {
+    // 清單載入完成後才有語言代碼。先確認完整選單收錄希伯來文，再回到「自動辨識」。
+    double deadline = now() + 12;
+    NSUInteger attempts = 0;
+    while (now() < deadline && attempts < 5) {
+        id panel = captionWindow(application, title);
+        id popup = find(panel, @"AXPopUpButton", @"自動辨識");
+        if (!popup) { tick(); continue; }
+        attempts++;
+        if (!press(popup)) { tick(); continue; }
+        double opening = fmin(now() + 1.5, deadline);
+        NSMutableArray *items = [NSMutableArray array];
+        do {
+            tick();
+            [items removeAllObjects];
+            languageItems(popup, items);
+            if (items.count >= 7) break;
+        } while (now() < opening);
+        BOOL loaded = NO;
+        id selected = nil;
+        NSUInteger codes = 0;
+        for (id item in items) {
+            NSString *label = menuLabel(item);
+            if ([label isEqual:@"自動辨識"]) selected = item;
+            if ([label hasSuffix:@"(he)"]) loaded = YES;
+            if ([label hasSuffix:@")"] && [label containsString:@"("]) codes++;
+        }
+        printf("language_items=%lu codes=%lu he=%d auto=%d first=%s\n", (unsigned long)items.count,
+               (unsigned long)codes, loaded, !!selected, items.count ? menuLabel(items.firstObject).UTF8String : "");
+        if (!selected) selected = find(popup, @"AXMenuItem", @"自動辨識");
+        if (!selected) continue;
+        AXError result = AXUIElementPerformAction((__bridge AXUIElementRef)selected, kAXPressAction);
+        // 重新讀取控制項，絕不重用更新前的選單節點。
+        double closing = fmin(now() + 1.5, deadline);
+        do {
+            tick();
+            id control = find(captionWindow(application, title), @"AXPopUpButton", @"自動辨識");
+            NSNumber *expanded = attr(control, kAXExpandedAttribute);
+            if (!control || expanded.boolValue) continue;
+            if (loaded && codes > 7 && (result == kAXErrorSuccess || result == kAXErrorCannotComplete)) {
+                printf("language_menu_opened_and_closed=1 attempts=%lu ax_status=%d\n", (unsigned long)attempts, result);
+                return YES;
+            }
+            break;
+        } while (now() < closing);
+        for (int i = 0; i < 5; i++) tick();
+    }
+    puts("FAIL async_language_menu");
+    return NO;
+}
+
 static BOOL checkLaunch(NSRunningApplication *app, NSString *title) {
     pid_t pid = app.processIdentifier;
     id application = CFBridgingRelease(AXUIElementCreateApplication(pid));
@@ -84,21 +153,7 @@ static BOOL checkLaunch(NSRunningApplication *app, NSString *title) {
         return NO;
     }
 
-    // 載入完成後的語言列表含 (he)，開機時的七個預設選項不含這個語種。
-    NSString *name = [[[NSLocale alloc] initWithLocaleIdentifier:@"zh_Hant_TW"] localizedStringForLanguageCode:@"he"];
-    NSString *expandedItem = [NSString stringWithFormat:@"%@ (he)", name ?: @"he"];
-    BOOL loaded = NO;
-    deadline = now() + 8;
-    while (!loaded && now() < deadline && !app.terminated) {
-        id popup = find(panel, @"AXPopUpButton", @"自動辨識");
-        if (!press(popup)) { tick(); continue; }
-        tick();
-        loaded = find(popup, @"AXMenuItem", expandedItem) != nil;
-        id selected = find(popup, @"AXMenuItem", @"自動辨識");
-        if (!press(selected)) { puts("FAIL close_language_menu"); return NO; }
-        tick();
-    }
-    if (!loaded) { puts("FAIL async_language_menu"); return NO; }
+    if (!checkLanguageMenu(application, title)) return NO;
 
     double start = now();
     unsigned samples = 0;

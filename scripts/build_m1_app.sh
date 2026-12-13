@@ -66,6 +66,19 @@ if cmp -s "$res/build-id" "$app/Contents/Resources/build-id" && codesign --verif
     printf '%s\n' "$app"
     exit 0
 fi
+# 語言代碼來自本次打包的辨識器。啟動選單不必等 Python 子程序或模型就緒。
+"$runtime" -I -B - "$res/m1" "$res/languages.plist" <<'PYLANG'
+import plistlib
+import sys
+sys.path.insert(0, sys.argv[1])
+from asr import QWEN_LANGUAGES, WHISPER_LANGUAGES
+
+qwen, whisper = set(QWEN_LANGUAGES), set(WHISPER_LANGUAGES)
+if not qwen or not whisper:
+    raise SystemExit("辨識器語言清單不能為空。")
+with open(sys.argv[2], "wb") as output:
+    plistlib.dump({"auto": sorted(qwen | whisper), "qwen": sorted(qwen), "whisper": sorted(whisper)}, output)
+PYLANG
 if [[ -z $probe ]]; then
     bash "$project/scripts/build_m0.sh" --probe-only "$stage/probe" >&2
     mkdir -p "$bundle/Contents/Helpers"
@@ -97,7 +110,7 @@ else
     done
     /usr/bin/iconutil -c icns "$iconset" -o "$res/BeingBridge.icns"
 fi
-xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -mmacosx-version-min=14.2 -framework Cocoa \
+xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -mmacosx-version-min=14.2 -framework Cocoa -framework QuartzCore \
     "$project"/src/m1/*.m -o "$bundle/Contents/MacOS/BeingBridgeCaptions"
 codesign --force --sign - "$bundle" >&2
 codesign --verify --deep --strict "$bundle"

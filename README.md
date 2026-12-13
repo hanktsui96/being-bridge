@@ -1,25 +1,29 @@
 # Being Bridge
 
-**[v0.5.0 原始碼預覽版](https://github.com/hanktsui96/being-bridge/releases/tag/v0.5.0)** · [下載 ZIP](https://github.com/hanktsui96/being-bridge/archive/refs/tags/v0.5.0.zip) · [下載 tar.gz](https://github.com/hanktsui96/being-bridge/archive/refs/tags/v0.5.0.tar.gz) · **[繁中安裝說明](https://github.com/hanktsui96/being-bridge/blob/v0.5.0/docs/M1.md#從原始碼建置)** · [更新內容](CHANGELOG.md)
+**[0.5.7 原始碼](https://github.com/hanktsui96/being-bridge/tree/main)** · [下載 ZIP](https://github.com/hanktsui96/being-bridge/archive/refs/heads/main.zip) · [下載 tar.gz](https://github.com/hanktsui96/being-bridge/archive/refs/heads/main.tar.gz) · **[繁中安裝說明](docs/M1.md#從原始碼建置)** · [更新內容](CHANGELOG.md)
 
-上一版 **[v0.3.1 預覽版](https://github.com/hanktsui96/being-bridge/releases/tag/v0.3.1)** · [下載原始碼 ZIP](https://github.com/hanktsui96/being-bridge/archive/refs/tags/v0.3.1.zip) · [下載原始碼 tar.gz](https://github.com/hanktsui96/being-bridge/archive/refs/tags/v0.3.1.tar.gz) · **[繁中安裝說明](https://github.com/hanktsui96/being-bridge/blob/v0.3.1/docs/M1.md#從原始碼建置)**
+上一版 **[v0.5.0 預覽版](https://github.com/hanktsui96/being-bridge/releases/tag/v0.5.0)** · [下載原始碼 ZIP](https://github.com/hanktsui96/being-bridge/archive/refs/tags/v0.5.0.zip) · [下載原始碼 tar.gz](https://github.com/hanktsui96/being-bridge/archive/refs/tags/v0.5.0.tar.gz) · **[繁中安裝說明](https://github.com/hanktsui96/being-bridge/blob/v0.5.0/docs/M1.md#從原始碼建置)**
 
-在 Mac 上把正在播放的聲音轉成原文與繁簡中文字幕。0.5.0 預設接收全機播放聲音，包含通知。只想聽指定播放器時，先選「單一程式」再按「開始」。
+在 Mac 上把正在播放的聲音轉成原文與繁簡中文字幕。預設接收全機播放聲音，包含通知。只想聽指定播放器時，先選「單一程式」再按「開始」。
 
-- 自動辨識語言，也可以手動指定。預設開啟雙模型複核，桌面字幕會提示數字、否定或外文專名的分歧。
+## 0.5.7 即時雙語字幕
+
+- 即時串流翻譯。中文一有結果就和相應的原文一起顯示。說話途中可能隨後文修正，換句或改口時會保留已有文字，等新譯文接上。
+- 自動辨識語言，也可以手動指定。兩個模型有分歧時會在本機重聽。遇到粵英混語漏聽的英文詞，也會用粵語再次複核。確認修正後，原文和譯文一起更新。
+- 控制窗可回看最近 60 段。按「回到即時」會跳到最新一句，並跟隨後續翻譯。
 - 啟動時檢查本機模型檔案和翻譯服務。可在開始前填寫專名詞庫，或選用電影、遊戲、會議三種字幕樣式。
 - 桌面字幕可保留上一句，也可切換「滑鼠穿透」與「透明字幕框」，拖動框的右下角即可連同文字縮放。
 - 音訊擷取、辨識與翻譯都在本機執行。一般使用時不儲存錄音或逐字稿。
 
 ## 從原始碼開始
 
-完整字幕流程已在 Apple Silicon 的 Mac Studio、macOS 27.2 上實測。請先依說明準備本機模型和執行環境，再從專案根目錄建置。
+此版本提供原始碼，需要 Apple Silicon Mac、Xcode 和本機模型。已在 macOS 27.2 的 Mac Studio 上建置並驗證。請先依[繁中安裝說明](docs/M1.md#從原始碼建置)準備執行環境，再從專案根目錄建置。
 
 ```sh
 bash scripts/run_m1.sh --build-app
 ```
 
-開啟指令輸出位置的 **Being Bridge.app**，按「開始」並播放有聲內容。下載 `v0.3.1` 原始碼預覽版時，先在 App 選取播放來源再按「開始」。[安裝與操作步驟](docs/M1.md)
+開啟指令輸出位置的 **Being Bridge.app**，按「開始」並播放有聲內容。從 0.5.0 升級時可沿用相容的模型和執行環境。確認視窗標題顯示 0.5.7。[開始看字幕](docs/M1.md#開始看字幕)
 
 ## Steam Deck 實驗功能
 
@@ -39,4 +43,4 @@ Being Bridge 原始碼採 Apache License 2.0。App 圖示保留所有權利。�
 
 ## English overview
 
-Being Bridge is a macOS app for live, on-device captions. Version 0.5.0 captions system playback by default, including notifications. You can also select a single audio process before starting. It shows the original speech alongside Traditional and Simplified Chinese translations and flags disagreements between recognizers. The source preview requires a local build and separately installed models. [Build and test instructions](docs/M1.md)
+Being Bridge is a macOS app for live, on-device captions. It captions system playback by default, including notifications. You can also select a single audio process before starting. It shows the original speech alongside Traditional and Simplified Chinese translations. Version 0.5.7 combines live streaming translation with automatic transcript review. The app displays the first translated words as they arrive and updates them in place as more speech comes in. To resume automatic scrolling after reading earlier captions, click 「回到即時」. The source preview requires a local build and separately installed models. [Build and test instructions](docs/M1.md)

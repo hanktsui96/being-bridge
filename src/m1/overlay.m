@@ -2,6 +2,7 @@
 #import <Cocoa/Cocoa.h>
 #import "DesktopCaptions.h"
 #import "DeckDisplay.h"
+#import "CaptionWorkspace.h"
 
 static NSString *stringField(NSDictionary *object, NSString *key) {
     return [object[key] isKindOfClass:NSString.class] ? object[key] : @"";
@@ -22,12 +23,22 @@ static NSButton *button(NSString *title, id target, SEL action) {
     return [NSButton buttonWithTitle:title target:target action:action];
 }
 
-static NSStackView *row(NSArray<NSView *> *views) {
-    NSStackView *stack = [NSStackView stackViewWithViews:views];
-    stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    stack.alignment = NSLayoutAttributeCenterY;
-    stack.spacing = 8;
-    return stack;
+static void menuStyle(NSPopUpButton *menu, NSString *name, NSString *symbol) {
+    menu.bordered = NO;
+    menu.font = [NSFont systemFontOfSize:14 weight:NSFontWeightMedium];
+    menu.accessibilityLabel = name;
+    for (NSMenuItem *item in menu.itemArray)
+        item.image = BridgeSymbol(symbol, 14, NSFontWeightMedium);
+}
+
+static NSButton *iconButton(NSString *symbol, NSString *description, id target, SEL action) {
+    NSButton *item = [NSButton buttonWithImage:BridgeSymbol(symbol, 15, NSFontWeightRegular) target:target action:action];
+    item.toolTip = description;
+    item.accessibilityLabel = description;
+    item.bordered = NO;
+    [item.widthAnchor constraintEqualToConstant:30].active = YES;
+    [item.heightAnchor constraintEqualToConstant:30].active = YES;
+    return item;
 }
 
 static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
@@ -35,7 +46,7 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     menu.lastItem.representedObject = code;
 }
 
-@interface CaptionOverlay : NSObject <NSApplicationDelegate, NSWindowDelegate> {
+@interface CaptionOverlay : NSObject <NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate> {
     NSString *pythonPath, *scriptPath, *probePath, *deckConnector;
     NSPopUpButton *device, *scope;
     DeckDisplay *deckDisplay;
@@ -44,15 +55,20 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     NSComboBox *sources;
     NSDictionary<NSString *, NSNumber *> *sourcePIDs;
     NSPopUpButton *language, *recognizer;
-    NSButton *refresh, *toggle, *pause, *verify, *showSource, *muteSource;
-    NSButton *desktopSwitch, *moveDesktop, *keepPrevious;
+    NSButton *refresh, *toggle, *pause, *moveDesktop, *clearButton, *settingsButton;
+    NSSwitch *desktopSwitch, *keepPrevious, *verify, *showSource, *muteSource;
+    NSTextField *desktopLabel;
+    NSStackView *sourcePicker, *desktopOptions;
+    NSPopover *preferences;
+    CaptionWorkspace *workspace;
+    BOOL receiving, pickingLanguage, pendingLanguageRefresh;
     NSSegmentedControl *desktopMode;
     DesktopCaptions *desktop;
     NSString *currentCue;
     unsigned long long newestCue;
     NSDictionary<NSString *, CaptionLine *> *lines;
     CaptionLine *blank;
-    NSTimer *animation, *expiry;
+    NSTimer *expiry;
     BOOL desktopExpired;
     NSString *previousCandidate, *readingCue, *readingContent;
     NSMutableArray<NSString *> *readingQueue;
@@ -64,27 +80,52 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     NSDictionary *languageCodes;
     NSSegmentedControl *variants;
     NSScrollView *scroll;
+    NSButton *backToLive;
+    BOOL readingHistory, changingTranscript;
+    NSSize viewportSize;
     NSTextView *transcript;
     NSTextField *status;
     NSButton *namesButton, *health;
+    NSToolbarItem *healthItem;
     NSPopUpButton *presets;
     NSTask *worker;
+    NSMutableSet<NSTask *> *startupChecks;
+    NSUInteger startingChecks;
     NSMutableArray<NSString *> *order;
     NSMutableDictionary<NSString *, NSMutableDictionary *> *captions;
     NSMutableOrderedSet<NSString *> *discarded;
+    NSMutableDictionary<NSString *, NSString *> *pendingSources;
     CGFloat fontSize;
     BOOL stopping, quitting, refreshing, paused, pauseRequested, workerReportedError;
     unsigned long long generation, clearedThrough;
 }
+@property(nonatomic) BOOL environmentCheckOnly;
 - (instancetype)initWithArguments:(NSArray<NSString *> *)args;
 @end
+
+// 給本機更新工具的結果只含版本與狀態，不輸出工作碟路徑、模型清單或字幕。
+static void writeEnvironmentStatus(NSDictionary *report, BOOL timedOut) {
+    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+    BOOL ready = !timedOut && [report[@"ok"] isEqual:@YES];
+    NSDictionary *result = @{@"ready": @(ready), @"timedOut": @(timedOut),
+        @"version": stringField(info, @"CFBundleShortVersionString"),
+        @"build": stringField(info, @"CFBundleVersion")};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
+    if (data.length) {
+        fwrite(data.bytes, 1, data.length, stdout);
+        fputc('\n', stdout);
+        fflush(stdout);
+    }
+}
 
 @implementation CaptionOverlay
 - (instancetype)initWithArguments:(NSArray<NSString *> *)args {
     if ((self = [super init])) {
         pythonPath = args[1]; scriptPath = args[2]; probePath = args[3];
+        startupChecks = [NSMutableSet new];
         order = [NSMutableArray new];
         captions = [NSMutableDictionary new];
+        pendingSources = [NSMutableDictionary new];
         discarded = [NSMutableOrderedSet new];
         historyBlocks = [NSMutableDictionary new];
         blank = [CaptionLine new];
@@ -97,6 +138,14 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
+    if (self.environmentCheckOnly) {
+        // 由使用者啟動的更新檢查允許較長的授權時間。此模式不建立收音或字幕控制項。
+        [self runEnvironmentCheck:90 completion:^(NSDictionary *report, BOOL timedOut) {
+            writeEnvironmentStatus(report, timedOut);
+            [NSApp terminate:self];
+        }];
+        return;
+    }
     NSMenu *bar = [NSMenu new];
     NSMenuItem *appItem = [bar addItemWithTitle:@"Being Bridge" action:NULL keyEquivalent:@""];
     appItem.submenu = [[NSMenu alloc] initWithTitle:@"Being Bridge"];
@@ -108,7 +157,7 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     [edit.submenu addItemWithTitle:@"貼上" action:@selector(paste:) keyEquivalent:@"v"];
     [edit.submenu addItemWithTitle:@"全選" action:@selector(selectAll:) keyEquivalent:@"a"];
     NSApp.mainMenu = bar;
-    panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 840, 360)
+    panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 842, 448)
                                       styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                  NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable)
                                         backing:NSBackingStoreBuffered defer:NO];
@@ -118,8 +167,16 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     panel.level = NSFloatingWindowLevel;
     panel.hidesOnDeactivate = NO;
     panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
-    panel.minSize = NSMakeSize(760, 270);
-    panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    panel.contentMinSize = NSMakeSize(668, 336);
+    panel.toolbarStyle = NSWindowToolbarStyleUnified;
+    panel.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    panel.titlebarAppearsTransparent = YES;
+    panel.backgroundColor = [NSColor colorWithName:@"CaptionBackground" dynamicProvider:^NSColor *(NSAppearance *style) {
+        BOOL dark = [[style bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]]
+            isEqual:NSAppearanceNameDarkAqua];
+        return dark ? [NSColor colorWithSRGBRed:.145 green:.151 blue:.17 alpha:1] :
+                      [NSColor colorWithSRGBRed:.951 green:.955 blue:.964 alpha:1];
+    }];
     panel.delegate = self;
     sources = [NSComboBox new];
     sources.toolTip = @"只擷取清單中選定的播放來源。";
@@ -131,7 +188,16 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     pause = button(@"暫停", self, @selector(togglePause:));
     pause.enabled = NO;
     pause.toolTip = @"暫停收音並留住已收到的字幕，繼續後從當下收音。";
-    toggle.bezelColor = NSColor.controlAccentColor;
+    toggle.bezelStyle = NSBezelStyleFlexiblePush;
+    toggle.controlSize = NSControlSizeLarge;
+    toggle.imagePosition = NSImageLeading;
+    toggle.imageHugsTitle = YES;
+    toggle.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+    [toggle.widthAnchor constraintEqualToConstant:105].active = YES;
+    [toggle.heightAnchor constraintEqualToConstant:38].active = YES;
+    pause.imagePosition = NSImageLeading;
+    pause.imageHugsTitle = YES;
+    pause.controlSize = NSControlSizeLarge;
     NSString *config = NSProcessInfo.processInfo.environment[@"BEING_BRIDGE_DECK_CONFIG"];
     deckConnector = [NSBundle.mainBundle pathForResource:@"deck-connect" ofType:nil];
     if (config.length && deckConnector && [NSFileManager.defaultManager isReadableFileAtPath:config]) {
@@ -143,14 +209,20 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
         deckDisplay = [DeckDisplay new];
     }
     NSMutableArray *sourceControls = [NSMutableArray array];
-    if (device) [sourceControls addObject:device];
+    if (device) {
+        menuStyle(device, @"播放裝置", @"desktopcomputer");
+        device.lastItem.image = BridgeSymbol(@"gamecontroller", 14, NSFontWeightMedium);
+        [sourceControls addObject:device];
+    }
     scope = [NSPopUpButton new];
     [scope addItemsWithTitles:@[@"全機聲音", @"單一程式"]];
-    scope.toolTip = @"全機包含同時播放的其他聲音。單一程式可只聽指定播放器。";
     scope.target = self;
     scope.action = @selector(changeScope:);
-    [sourceControls addObjectsFromArray:@[scope, sources, refresh, [NSView new], pause, toggle]];
-    NSStackView *top = row(sourceControls);
+    menuStyle(scope, @"擷取範圍", @"speaker.wave.2");
+    sources.accessibilityLabel = @"播放來源";
+    refresh.image = BridgeSymbol(@"arrow.clockwise", 12, NSFontWeightMedium);
+    refresh.imagePosition = NSImageLeading;
+    sourcePicker = BridgeRow(@[sources, refresh], 10);
 
     language = [NSPopUpButton new];
     for (NSArray *option in @[@[@"自動辨識", @"auto"], @[@"英語", @"en"], @[@"粵語", @"yue"],
@@ -164,17 +236,22 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     recognizer.target = self;
     recognizer.action = @selector(updateLanguages:);
     recognizer.toolTip = @"本機語音辨識模型";
-    verify = [NSButton checkboxWithTitle:@"雙模型複核" target:nil action:NULL];
-    verify.toolTip = @"比對兩份辨識，數字、否定和專名有差異時在桌面提示。";
+    menuStyle(language, @"原文語言", @"globe");
+    NSNotificationCenter *notifications = NSNotificationCenter.defaultCenter;
+    [notifications addObserver:self selector:@selector(languageMenuTracking:) name:NSMenuDidBeginTrackingNotification object:language.menu];
+    [notifications addObserver:self selector:@selector(languageMenuTracking:) name:NSMenuDidEndTrackingNotification object:language.menu];
+    recognizer.accessibilityLabel = @"辨識模型";
+    verify = BridgeSwitch(@"自動複核與修正", nil, NULL);
+    verify.toolTip = @"兩個本機模型比對原文，有分歧時自動重聽。確認修正後同步更新譯文。";
     verify.state = NSControlStateValueOn;
-    showSource = [NSButton checkboxWithTitle:@"顯示原文" target:self action:@selector(redraw:)];
+    showSource = BridgeSwitch(@"顯示原文", self, @selector(redraw:));
     showSource.state = NSControlStateValueOn;
-    muteSource = [NSButton checkboxWithTitle:@"靜音原聲" target:nil action:NULL];
+    muteSource = BridgeSwitch(@"靜音原聲", self, @selector(updateMuteIndicator:));
     muteSource.toolTip = @"開啟時，擷取期間會靜音 Mac 的播放聲音，字幕繼續更新。";
-    keepPrevious = [NSButton checkboxWithTitle:@"保留上句" target:self action:@selector(changeReadingMode:)];
+    keepPrevious = BridgeSwitch(@"保留上句", self, @selector(changeReadingMode:));
     keepPrevious.state = ![NSUserDefaults.standardUserDefaults boolForKey:@"DesktopCurrentOnly"];
     keepPrevious.toolTip = @"桌面字幕上方保留前句中文，下方繼續顯示當句。";
-    NSStackView *options = row(@[language, recognizer, verify, showSource, muteSource, keepPrevious]);
+    preferences = BridgePreferences(recognizer, verify, muteSource, showSource, keepPrevious);
 
     scroll = [NSScrollView new];
     scroll.hasVerticalScroller = YES;
@@ -189,21 +266,39 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     transcript.textContainer.widthTracksTextView = YES;
     transcript.textContainer.containerSize = NSMakeSize(700, CGFLOAT_MAX);
     transcript.autoresizingMask = NSViewWidthSizable;
-    transcript.textContainerInset = NSMakeSize(3, 5);
+    transcript.textContainerInset = NSMakeSize(16, 13);
+    transcript.accessibilityLabel = @"字幕紀錄";
     scroll.documentView = transcript;
+    backToLive = button(@"回到即時", self, @selector(returnToLive:));
+    backToLive.image = BridgeSymbol(@"arrow.down.circle.fill", 14, NSFontWeightMedium);
+    backToLive.imagePosition = NSImageLeading;
+    backToLive.bezelStyle = NSBezelStyleFlexiblePush;
+    backToLive.bezelColor = NSColor.controlAccentColor;
+    backToLive.controlSize = NSControlSizeSmall;
+    backToLive.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+    backToLive.hidden = YES;
+    backToLive.toolTip = @"跳到最新字幕，並跟隨後續翻譯。";
+    backToLive.accessibilityLabel = @"回到即時";
+    scroll.contentView.postsBoundsChangedNotifications = YES;
+    [notifications addObserver:self selector:@selector(historyPositionChanged:)
+                          name:NSViewBoundsDidChangeNotification object:scroll.contentView];
+    [notifications addObserver:self selector:@selector(historyPositionChanged:)
+                          name:NSTextViewDidChangeSelectionNotification object:transcript];
     status = [NSTextField labelWithString:@""];
     status.lineBreakMode = NSLineBreakByTruncatingTail;
+    status.allowsExpansionToolTips = YES;
     status.textColor = NSColor.secondaryLabelColor;
     [status setContentCompressionResistancePriority:200 forOrientation:NSLayoutConstraintOrientationHorizontal];
     variants = [NSSegmentedControl segmentedControlWithLabels:@[@"繁體", @"簡體", @"繁＋簡"]
                                                  trackingMode:NSSegmentSwitchTrackingSelectOne
                                                        target:self action:@selector(redraw:)];
     variants.selectedSegment = 0;
-    NSButton *small = button(@"字−", self, @selector(changeSize:));
-    NSButton *large = button(@"字＋", self, @selector(changeSize:));
-    small.tag = -1; large.tag = 1;
+    variants.accessibilityLabel = @"中文顯示方式";
+    for (NSInteger i = 0; i < 3; ++i) [variants setWidth:i == 2 ? 61 : 51 forSegment:i];
     desktop = [DesktopCaptions new];
-    desktopSwitch = [NSButton checkboxWithTitle:@"桌面字幕" target:self action:@selector(toggleDesktop:)];
+    desktopLabel = [NSTextField labelWithString:@"桌面字幕"];
+    desktopLabel.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    desktopSwitch = BridgeSwitch(@"桌面字幕", self, @selector(toggleDesktop:));
     desktopSwitch.toolTip = @"在其他視窗上方顯示字幕。";
     desktopMode = [NSSegmentedControl segmentedControlWithLabels:@[@"滑鼠穿透", @"透明字幕框"]
         trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeDesktopMode:)];
@@ -211,82 +306,192 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     [desktopMode setToolTip:@"直接點擊字幕下方的影片。" forSegment:0];
     [desktopMode setToolTip:@"拖曳框內移動，拉右下角可連同文字一起縮放。" forSegment:1];
     moveDesktop = button(@"調整位置", self, @selector(moveDesktop:));
+    desktopOptions = BridgeRow(@[desktopMode, moveDesktop, [NSView new]], 10);
     [self updateDesktopControls];
     __weak NSButton *moveButton = moveDesktop;
     desktop.didPosition = ^{ moveButton.title = @"調整位置"; };
-    NSView *spacer = [NSView new];
-    namesButton = button(@"專名詞庫…", self, @selector(editNames:));
-    namesButton.toolTip = @"人名與品牌只在本機保存，供 Qwen 辨識參考。";
+    namesButton = iconButton(@"book.closed", @"專名詞庫", self, @selector(editNames:));
+    settingsButton = iconButton(@"slider.horizontal.3", @"字幕設定", self, @selector(openSettings:));
+    [appItem.submenu insertItemWithTitle:@"字幕設定…" action:@selector(openSettings:) keyEquivalent:@"," atIndex:0].target = self;
+    [appItem.submenu insertItem:NSMenuItem.separatorItem atIndex:1];
     health = button(@"檢查環境", self, @selector(checkEnvironment:));
+    health.imagePosition = NSImageLeading;
+    health.imageHugsTitle = YES;
+    health.bordered = NO;
+    health.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    health.contentTintColor = NSColor.secondaryLabelColor;
+    [health.widthAnchor constraintEqualToConstant:114].active = YES;
+    NSToolbar *toolbar = [[NSToolbar alloc] initWithIdentifier:@"CaptionToolbar"];
+    toolbar.delegate = self;
+    toolbar.displayMode = NSToolbarDisplayModeIconOnly;
+    if (@available(macOS 15.0, *)) toolbar.allowsDisplayModeCustomization = NO;
+    panel.toolbar = toolbar;
+
     presets = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:YES];
     [presets addItemsWithTitles:@[@"字幕樣式", @"電影 · 中文雙句", @"遊戲 · 精簡單句", @"會議 · 雙語對照"]];
+    menuStyle(presets, @"字幕樣式", @"paintbrush");
+    NSArray *icons = @[@"film", @"gamecontroller", @"person.2"];
+    for (NSUInteger i = 0; i < icons.count; ++i)
+        presets.itemArray[i + 1].image = BridgeSymbol(icons[i], 14, NSFontWeightMedium);
     presets.target = self;
     presets.action = @selector(applyPreset:);
-    NSStackView *info = row(@[status, [NSView new], health, namesButton, presets]);
-    NSStackView *bottom = row(@[desktopSwitch, desktopMode, moveDesktop, spacer, variants, small, large,
-                                button(@"清除", self, @selector(clear:))]);
-
+    NSSegmentedControl *sizes = [NSSegmentedControl segmentedControlWithImages:
+        @[BridgeSymbol(@"textformat.size.smaller", 14, NSFontWeightMedium),
+          BridgeSymbol(@"textformat.size.larger", 14, NSFontWeightMedium)]
+        trackingMode:NSSegmentSwitchTrackingMomentary target:self action:@selector(changeSize:)];
+    sizes.accessibilityLabel = @"字幕字級";
+    [sizes setToolTip:@"縮小字級" forSegment:0];
+    [sizes setToolTip:@"放大字級" forSegment:1];
+    [sizes setWidth:34 forSegment:0]; [sizes setWidth:34 forSegment:1];
+    clearButton = iconButton(@"trash", @"清除字幕", self, @selector(clear:));
+    clearButton.enabled = NO;
+    [sourceControls addObjectsFromArray:@[scope, BridgeRule(YES), language, [NSView new], variants]];
+    [language.widthAnchor constraintLessThanOrEqualToConstant:155].active = YES;
+    [language setContentCompressionResistancePriority:500 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    workspace = [[CaptionWorkspace alloc] initWithScroll:scroll status:status
+        routing:BridgeRow(sourceControls, 9) sourcePicker:sourcePicker returnButton:backToLive];
+    NSStackView *footer = BridgeRow(@[desktopSwitch, desktopLabel, BridgeRule(YES), presets, sizes,
+                                      clearButton, [NSView new], pause, toggle], 10);
+    NSStackView *bottom = [NSStackView stackViewWithViews:@[desktopOptions, footer]];
+    bottom.orientation = NSUserInterfaceLayoutOrientationVertical;
+    bottom.alignment = NSLayoutAttributeLeading;
+    bottom.spacing = 10;
     NSView *content = panel.contentView;
-    for (NSView *view in @[top, options, scroll, info, bottom]) {
+    for (NSView *view in @[workspace, bottom]) {
         view.translatesAutoresizingMaskIntoConstraints = NO;
         [content addSubview:view];
-        [view.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:14].active = YES;
-        [view.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-14].active = YES;
+        [view.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:15].active = YES;
+        [view.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-15].active = YES;
     }
     [NSLayoutConstraint activateConstraints:@[
-        [top.topAnchor constraintEqualToAnchor:content.topAnchor constant:10],
-        [sources.widthAnchor constraintGreaterThanOrEqualToConstant:180],
-        [options.topAnchor constraintEqualToAnchor:top.bottomAnchor constant:6],
-        [scroll.topAnchor constraintEqualToAnchor:options.bottomAnchor constant:8],
-        [info.topAnchor constraintEqualToAnchor:scroll.bottomAnchor constant:4],
-        [bottom.topAnchor constraintEqualToAnchor:info.bottomAnchor constant:4],
-        [bottom.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-10],
+        [workspace.topAnchor constraintEqualToAnchor:content.topAnchor constant:3],
+        [footer.widthAnchor constraintEqualToAnchor:bottom.widthAnchor],
+        [desktopOptions.widthAnchor constraintEqualToAnchor:bottom.widthAnchor],
+        [bottom.topAnchor constraintEqualToAnchor:workspace.bottomAnchor constant:14],
+        [bottom.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-15],
     ]];
+    [self lockControls:NO];
     [self changeScope:nil];
     [panel center];
+    [self loadLanguageCodes];
     [panel makeKeyAndOrderFront:nil];
     [NSApp activate];
-    [self loadLanguageCodes];
     [self checkEnvironment:nil];
 }
 
-- (void)checkEnvironment:(id)sender {
-    health.enabled = NO;
-    health.title = @"檢查中…";
-    BOOL showReport = sender != nil;
+- (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
+    (void)toolbar;
+    return @[NSToolbarFlexibleSpaceItemIdentifier, @"Health", NSToolbarSpaceItemIdentifier, @"Names", @"Settings"];
+}
+
+- (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {
+    return [self toolbarDefaultItemIdentifiers:toolbar];
+}
+
+- (NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSToolbarItemIdentifier)identifier
+   willBeInsertedIntoToolbar:(BOOL)insert {
+    (void)toolbar; (void)insert;
+    NSButton *control = @{@"Health":health, @"Names":namesButton, @"Settings":settingsButton}[identifier];
+    if (!control) return nil;
+    NSToolbarItem *item = [[NSToolbarItem alloc] initWithItemIdentifier:identifier];
+    item.label = control.accessibilityLabel ?: control.title;
+    item.view = control;
+    item.toolTip = control.toolTip;
+    if (control == health) healthItem = item;
+    item.autovalidates = NO;
+    return item;
+}
+
+- (void)openSettings:(id)sender {
+    (void)sender;
+    if (preferences.shown) { [preferences performClose:nil]; return; }
+    [preferences showRelativeToRect:settingsButton.bounds ofView:settingsButton preferredEdge:NSRectEdgeMinY];
+}
+
+- (void)updateWorkspace {
+    clearButton.enabled = order.count > 0;
+    [workspace showCount:order.count listening:worker != nil paused:paused ready:receiving error:workerReportedError];
+}
+
+// 首次授權可能讓子程序停在系統載入階段。檢查和讀取都在背景執行，
+// 主執行緒負責判定結果、逾時和退出。已取消的檢查不能覆寫重試的結果。
+- (void)runStartupCheck:(NSTask *)task timeout:(NSTimeInterval)seconds
+             completion:(void (^)(NSDictionary *, BOOL))completion {
+    if (quitting) return;
+    NSPipe *pipe = [NSPipe pipe];
+    task.standardInput = task.standardError = NSFileHandle.fileHandleWithNullDevice;
+    task.standardOutput = pipe;
+    [startupChecks addObject:task];
+    startingChecks++;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSTask *check = [NSTask new];
-        check.executableURL = [NSURL fileURLWithPath:self->pythonPath];
-        NSString *script = [self->scriptPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"preflight.py"];
-        check.arguments = @[@"-B", script];
-        NSPipe *pipe = [NSPipe pipe];
-        check.standardOutput = pipe;
-        check.standardError = NSFileHandle.fileHandleWithNullDevice;
-        NSDictionary *report = nil;
-        if ([check launchAndReturnError:nil]) {
-            NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
-            [check waitUntilExit];
-            if (!check.terminationStatus && data.length)
-                report = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        }
-        NSArray *details = report[@"details"] ?: @[@"請確認工作碟、本機 Python 和模型環境。"];
-        NSString *body = [[details componentsJoinedByString:@"\n"] stringByAppendingString:
-            @"\n\n只檢查檔案與本機服務。按「開始」時才會嘗試擷取和確認系統授權。"];
+        BOOL launched = [task launchAndReturnError:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->health.title = [report[@"ok"] boolValue] ? @"環境已就緒" : @"檢查環境 ⚠";
-            self->health.toolTip = body;
-            self->health.enabled = YES;
-            if (!showReport || self->quitting) return;
-            NSAlert *alert = [NSAlert new];
-            alert.messageText = @"本機環境檢查";
-            alert.informativeText = body;
-            [alert addButtonWithTitle:@"完成"];
-            [alert addButtonWithTitle:@"重新檢查"];
-            [alert beginSheetModalForWindow:self->panel completionHandler:^(NSModalResponse result) {
-                if (result == NSAlertSecondButtonReturn) [self checkEnvironment:self->health];
-            }];
+            self->startingChecks--;
+            if (![self->startupChecks containsObject:task] && task.running) [task terminate];
+            if (self->quitting && !self->startingChecks && !self->worker)
+                [NSApp replyToApplicationShouldTerminate:YES];
+        });
+        NSDictionary *result = nil;
+        if (launched) {
+            NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
+            [task waitUntilExit];
+            if (!task.terminationStatus && data.length)
+                result = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (![self->startupChecks containsObject:task]) return;
+            [self->startupChecks removeObject:task];
+            completion([result isKindOfClass:NSDictionary.class] ? result : nil, NO);
         });
     });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (![self->startupChecks containsObject:task]) return;
+        [self->startupChecks removeObject:task];
+        if (task.running) [task terminate];
+        completion(nil, YES);
+    });
+}
+
+- (void)runEnvironmentCheck:(NSTimeInterval)timeout completion:(void (^)(NSDictionary *, BOOL))completion {
+    NSTask *check = [NSTask new];
+    check.executableURL = [NSURL fileURLWithPath:pythonPath];
+    NSString *script = [scriptPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"preflight.py"];
+    check.arguments = @[@"-B", script];
+    [self runStartupCheck:check timeout:timeout completion:completion];
+}
+
+- (void)checkEnvironment:(id)sender {
+    if (quitting || !health.enabled) return;
+    health.enabled = NO;
+    health.title = @"檢查中…";
+    healthItem.label = health.accessibilityLabel = health.title;
+    health.image = BridgeSymbol(@"ellipsis.circle", 13, NSFontWeightMedium);
+    healthItem.toolTip = health.toolTip = @"正在檢查本機模型與翻譯服務。若 macOS 詢問，請允許讀取模型所在的工作碟。";
+    BOOL showReport = sender != nil;
+    [self runEnvironmentCheck:15 completion:^(NSDictionary *report, BOOL timedOut) {
+        NSArray *details = report[@"details"];
+        if (!details.count) details = @[timedOut ? @"本機檢查逾時。" : @"無法啟動本機檢查。",
+            @"請確認工作碟已連接，並允許 Being Bridge 讀取工作碟。若已授權，請確認本機 Python 與模型路徑。"];
+        NSString *body = [[details componentsJoinedByString:@"\n"] stringByAppendingString:
+            @"\n\n只檢查檔案與本機服務。按「開始」時才會嘗試擷取和確認系統授權。"];
+        BOOL ok = [report[@"ok"] boolValue];
+        self->health.title = ok ? @"環境已就緒" : (timedOut ? @"檢查逾時" : @"檢查環境");
+        self->health.image = [BridgeSymbol(ok ? @"checkmark.circle" : @"exclamationmark.triangle", 14,
+            NSFontWeightMedium) imageWithSymbolConfiguration:[NSImageSymbolConfiguration
+                configurationWithPaletteColors:@[ok ? NSColor.systemGreenColor : NSColor.systemOrangeColor]]];
+        self->healthItem.label = self->health.accessibilityLabel = self->health.title;
+        self->healthItem.toolTip = self->health.toolTip = body;
+        self->health.enabled = YES;
+        if (!showReport) return;
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"本機環境檢查";
+        alert.informativeText = body;
+        [alert addButtonWithTitle:@"完成"];
+        [alert addButtonWithTitle:@"重新檢查"];
+        [alert beginSheetModalForWindow:self->panel completionHandler:^(NSModalResponse result) {
+            if (result == NSAlertSecondButtonReturn) [self checkEnvironment:self->health];
+        }];
+    }];
 }
 
 - (void)editNames:(id)sender {
@@ -339,29 +544,38 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
 }
 
 - (void)loadLanguageCodes {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSTask *task = [NSTask new];
-        task.executableURL = [NSURL fileURLWithPath:self->pythonPath];
-        task.currentDirectoryURL = [NSURL fileURLWithPath:self->scriptPath.stringByDeletingLastPathComponent];
-        task.arguments = @[@"-B", @"-c", @"import json; from asr import QWEN_LANGUAGES as q, WHISPER_LANGUAGES as w; print(json.dumps({'auto':sorted(set(q)|set(w)),'qwen':sorted(q),'whisper':sorted(w)}))"];
-        task.standardError = [NSFileHandle fileHandleWithNullDevice];
-        NSPipe *pipe = [NSPipe pipe];
-        task.standardOutput = pipe;
-        if (![task launchAndReturnError:nil]) return;
-        NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
-        [task waitUntilExit];
-        NSDictionary *codes = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-        if (task.terminationStatus || ![codes isKindOfClass:NSDictionary.class]) return;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self->languageCodes = codes;
-            [self updateLanguages:nil];
-        });
-    });
+    NSURL *url = [NSBundle.mainBundle URLForResource:@"languages" withExtension:@"plist"];
+    NSDictionary *bundled = url ? [NSDictionary dictionaryWithContentsOfURL:url] : nil;
+    if ([bundled[@"auto"] count] && [bundled[@"qwen"] count] && [bundled[@"whisper"] count]) {
+        languageCodes = bundled;
+        [self updateLanguages:nil];
+        return;
+    }
+    // 直接以未打包的執行檔開發時，仍可從指定的辨識器讀取清單。
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:pythonPath];
+    task.currentDirectoryURL = [NSURL fileURLWithPath:scriptPath.stringByDeletingLastPathComponent];
+    task.arguments = @[@"-B", @"-c", @"import json; from asr import QWEN_LANGUAGES as q, WHISPER_LANGUAGES as w; print(json.dumps({'auto':sorted(set(q)|set(w)),'qwen':sorted(q),'whisper':sorted(w)}))"];
+    [self runStartupCheck:task timeout:15 completion:^(NSDictionary *codes, BOOL timedOut) {
+        if (!codes || timedOut) return;
+        self->languageCodes = codes;
+        [self updateLanguages:nil];
+    }];
+}
+
+- (void)languageMenuTracking:(NSNotification *)notification {
+    pickingLanguage = [notification.name isEqual:NSMenuDidBeginTrackingNotification];
+    if (!pickingLanguage && pendingLanguageRefresh)
+        dispatch_async(dispatch_get_main_queue(), ^{ [self updateLanguages:nil]; });
 }
 
 - (void)updateLanguages:(id)sender {
     (void)sender;
-    NSArray *codes = languageCodes[recognizer.selectedItem.representedObject];
+    // 載入中的語言清單不可抽換正在選取的選單項目。
+    pendingLanguageRefresh = pickingLanguage;
+    if (pickingLanguage) return;
+    NSString *model = recognizer.selectedItem.representedObject ?: @"auto";
+    NSArray *codes = languageCodes[model];
     if (!codes.count) return;
     NSString *previous = language.selectedItem.representedObject;
     NSLocale *locale = [[NSLocale alloc] initWithLocaleIdentifier:@"zh_Hant_TW"];
@@ -373,10 +587,21 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
         addOption(language, [NSString stringWithFormat:@"%@ (%@)", name, code], code);
         if ([code isEqual:previous]) [language selectItem:language.lastItem];
     }
+    menuStyle(language, @"原文語言", @"globe");
 }
 
 - (BOOL)usingDeck { return device && device.indexOfSelectedItem == 1; }
 - (BOOL)singleSource { return scope.indexOfSelectedItem == 1; }
+
+- (void)updateMuteIndicator:(id)sender {
+    (void)sender;
+    BOOL muted = ![self usingDeck] && muteSource.state == NSControlStateValueOn;
+    scope.itemArray[0].image = BridgeSymbol(muted ? @"speaker.slash.fill" : @"speaker.wave.2", 14, NSFontWeightMedium);
+    scope.itemArray[1].image = BridgeSymbol(muted ? @"speaker.slash.fill" : @"macwindow", 14, NSFontWeightMedium);
+    scope.accessibilityLabel = muted ? @"擷取範圍，靜音原聲已開啟" : @"擷取範圍";
+    scope.toolTip = muted ? @"已選擇靜音原聲，請至「字幕設定」調整。" :
+        @"全機包含同時播放的其他聲音。單一程式可只聽指定播放器。";
+}
 
 - (void)changeScope:(id)sender {
     (void)sender;
@@ -388,11 +613,14 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     BOOL remote = [self usingDeck];
     BOOL selectSource = [self singleSource];
     sources.placeholderString = remote ? @"選擇 Deck 上播放中的程式" : @"選擇 Mac 上播放中的程式";
-    muteSource.toolTip = selectSource ? @"僅將選定程式的原聲靜音。" : @"擷取期間靜音 Mac 上所有播放程式。";
+    muteSource.toolTip = remote ? @"掌機模式無法靜音原聲。" :
+        selectSource ? @"僅將選定程式的原聲靜音。" : @"擷取期間靜音 Mac 上所有播放程式。";
+    [self updateMuteIndicator:nil];
+    if (workerReportedError && !worker) { workerReportedError = NO; [self updateWorkspace]; }
     refresh.enabled = !worker;
-    sources.hidden = refresh.hidden = !selectSource;
+    sourcePicker.hidden = sources.hidden = refresh.hidden = !selectSource;
     if (selectSource) [self refreshSources:nil];
-    else status.stringValue = remote ? @"Deck 全機播放聲音，按「開始」擷取" : @"按「開始」擷取 Mac 的播放聲音";
+    else status.stringValue = remote ? @"按「開始」，將 Steam Deck 的播放聲音轉為字幕" : @"按「開始」，將 Mac 的播放聲音轉為字幕";
 }
 
 - (void)changeDevice:(id)sender {
@@ -402,8 +630,8 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     [self clear:nil];
     BOOL remote = [self usingDeck];
     muteSource.enabled = !remote;
-    muteSource.hidden = remote;
-    desktopSwitch.title = remote ? @"Deck 字幕" : @"桌面字幕";
+    desktopLabel.stringValue = remote ? @"Deck 字幕" : @"桌面字幕";
+    desktopSwitch.accessibilityLabel = desktopLabel.stringValue;
     desktopSwitch.state = remote ? NSControlStateValueOn : NSControlStateValueOff;
     [self toggleDesktop:nil];
     [scope selectItemAtIndex:0];
@@ -466,7 +694,14 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     toggle.title = locked ? @"停止" : @"開始";
     toggle.enabled = YES;
     pause.title = paused ? @"繼續" : @"暫停";
+    pause.hidden = !locked;
     pause.enabled = locked;
+    pause.image = BridgeSymbol(paused ? @"play.fill" : @"pause.fill", 12, NSFontWeightMedium);
+    toggle.image = BridgeSymbol(locked ? @"stop.fill" : @"play.fill", 13, NSFontWeightMedium);
+    toggle.accessibilityLabel = toggle.title;
+    pause.accessibilityLabel = pause.title;
+    toggle.bezelColor = locked ? NSColor.systemRedColor : NSColor.controlAccentColor;
+    [self updateWorkspace];
 }
 
 - (void)requestStop {
@@ -536,10 +771,11 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
         return;
     }
     worker = task;
-    stopping = paused = pauseRequested = workerReportedError = NO;
+    stopping = paused = pauseRequested = workerReportedError = receiving = NO;
     if (resume) { [self advanceReading]; [self armExpiry]; }
     else [self clear:nil];
     generation++;
+    [pendingSources removeAllObjects];
     newestCue = 0;
     clearedThrough = 0;
     [discarded removeAllObjects];
@@ -578,7 +814,7 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
             self->worker = nil;
             self->stopping = NO;
             [self lockControls:self->paused];
-            if (self->quitting) [NSApp replyToApplicationShouldTerminate:YES];
+            if (self->quitting && !self->startingChecks) [NSApp replyToApplicationShouldTerminate:YES];
         });
     });
 }
@@ -588,9 +824,10 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     NSString *message = stringField(event, @"message");
     if ([type isEqual:@"ready"] || [type isEqual:@"status"] || [type isEqual:@"error"]) {
         if ([type isEqual:@"error"]) workerReportedError = YES;
+        if ([type isEqual:@"ready"]) receiving = YES;
+        [self updateWorkspace];
         if (message.length) status.stringValue = message;
         else if ([type isEqual:@"ready"]) status.stringValue = @"正在接收音訊";
-        status.toolTip = status.stringValue;
         return;
     }
     if (![type isEqual:@"caption"]) return;
@@ -601,113 +838,114 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     if ([discarded containsObject:uid] ||
         (clearedThrough && part.longLongValue > 0 && (unsigned long long)part.longLongValue <= clearedThrough)) return;
     NSString *phase = stringField(event, @"phase");
-    NSString *previous = captions[uid][@"phase"];
+    // 舊版串流會先送出原文，再送出多個逐漸增長的中譯。定稿之後不再接受暫譯。
+    NSDictionary *previous = captions[uid];
+    NSString *prior = stringField(previous, @"phase");
+    BOOL draft = [phase isEqual:@"draft"];
+    BOOL translating = [phase isEqual:@"translating"];
+    BOOL progressing = [phase isEqual:@"progress"];
+    BOOL partial = [event[@"partial"] boolValue];
+    if (previous && ([prior isEqual:@"final"] || sourceFallback(previous))) return;
+    if (partial && !draft && !translating) return;
+    NSString *incoming = stringField(event, @"source");
+    if ([phase isEqual:@"original"]) {
+        if (pendingSources.count >= 8 && !pendingSources[uid]) {
+            NSString *oldest = [pendingSources.allKeys sortedArrayUsingSelector:@selector(localizedStandardCompare:)].firstObject;
+            [pendingSources removeObjectForKey:oldest];
+        }
+        if (incoming.length) pendingSources[uid] = incoming;
+        return;
+    }
     if ([phase isEqual:@"retracted"]) {
-        if (previous && ![previous isEqual:@"draft"]) return;
+        if (pendingSources[uid] || [prior isEqual:@"translating"]) return;
+        [pendingSources removeObjectForKey:uid];
         [self discardOnly:uid];
-        [captions removeObjectForKey:uid];
-        [order removeObject:uid];
-        if ([uid isEqual:previousCandidate]) previousCandidate = nil;
-        if ([uid isEqual:currentCue]) [self endCurrentCue];
-        else [self advanceReading];
+        if (previous) {
+            [captions removeObjectForKey:uid];
+            [order removeObject:uid];
+            if ([currentCue isEqual:uid]) [self endCurrentCue];
+            [self updateHistory:uid];
+        }
+        return;
+    }
+    BOOL preview = draft || translating || progressing;
+    if (!preview && ![phase isEqual:@"final"] && !sourceFallback(event)) return;
+    NSString *source = incoming.length ? incoming : pendingSources[uid];
+    NSMutableDictionary *entry = [event mutableCopy];
+    if (source.length) entry[@"source"] = source;
+    if (sourceFallback(entry)) [entry removeObjectsForKeys:@[@"traditional", @"simplified"]];
+    if (!readingText(entry).length) return;
+    unsigned long long number = MAX(0LL, part.longLongValue);
+    if (preview) {
+        if (number < newestCue || !source.length) return;
+        if (translating) {
+            if (![source isEqual:pendingSources[uid]]) return;
+        } else if (pendingSources[uid] || [prior isEqual:@"translating"]) return;
+        // 原文有新版本時先保留上一對字幕。新譯文從頭串流時，不能先抹掉已讀文字。
+        for (NSString *field in @[@"traditional", @"simplified"]) {
+            NSString *text = stringField(entry, field);
+            if (!text.length) return;
+            if (previous && (partial || progressing) && ![text hasPrefix:stringField(previous, field)]) return;
+        }
+        if (previous && progressing && ![source hasPrefix:stringField(previous, @"source")]) return;
+        if (previous && [readingText(previous) isEqual:readingText(entry)] &&
+            [stringField(previous, @"simplified") isEqual:stringField(entry, @"simplified")] &&
+            (partial || [source isEqual:stringField(previous, @"source")])) return;
+    } else {
+        [pendingSources removeObjectForKey:uid];
+    }
+    if (previous) {
+        captions[uid] = entry;
+        if ([uid isEqual:currentCue]) {
+            [self presentEntry:entry];
+            [self updateDesktop];
+        }
         [self updateHistory:uid];
         return;
     }
-    if (!captions[uid]) {
-        if (order.count >= 60) {
-            [self discard:order.firstObject];
-            [captions removeObjectForKey:order.firstObject];
-            [order removeObjectAtIndex:0];
+
+    // 遲到的定稿按原順序補進紀錄，不能搶走當句或倒放到桌面上欄。
+    NSUInteger index = order.count;
+    if (number && number <= newestCue) {
+        NSString *prefix = [NSString stringWithFormat:@"%llu/", generation];
+        while (index) {
+            NSString *earlier = order[index - 1];
+            if (![earlier hasPrefix:prefix] || [earlier substringFromIndex:prefix.length].longLongValue <= (long long)number) break;
+            index--;
         }
-        captions[uid] = [NSMutableDictionary new];
-        [order addObject:uid];
     }
-    NSMutableDictionary *entry = captions[uid];
-    if (([previous isEqual:@"translation_skipped"] && ![phase isEqual:@"review"]) ||
-        ([phase isEqual:@"draft"] && previous && ![previous isEqual:@"draft"]) ||
-        (([phase isEqual:@"original"] || [phase isEqual:@"translating"]) &&
-         ([previous isEqual:@"final"] || [previous isEqual:@"translation_error"]))) return;
-    // 來源改口後，舊暫譯（尤其數字和否定）不能再與新原文同時顯示。
-    NSString *incoming = stringField(event, @"source");
-    NSString *prior = stringField(entry, @"source");
-    if (![phase isEqual:@"review"] && incoming.length && prior.length && ![incoming isEqual:prior] &&
-        (stringField(entry, @"traditional").length || stringField(entry, @"simplified").length)) {
-        [entry removeObjectsForKeys:@[@"traditional", @"simplified"]];
-        entry[@"revising"] = @YES;
+    captions[uid] = entry;
+    [order insertObject:uid atIndex:index];
+    if (order.count > 60) {
+        [self discard:order.firstObject];
+        [captions removeObjectForKey:order.firstObject];
+        [order removeObjectAtIndex:0];
     }
-    if ([phase isEqual:@"translation_error"] || [phase isEqual:@"translation_skipped"]) {
-        [entry removeObjectsForKeys:@[@"traditional", @"simplified", @"revising"]];
-    }
-    if (![phase isEqual:@"review"]) entry[@"phase"] = phase;
-    NSArray *fields = [phase isEqual:@"review"] ? @[@"alternate", @"review"] : @[@"source", @"language", @"recognizer"];
-    for (NSString *field in fields) {
-        if ([event[field] isKindOfClass:NSString.class]) entry[field] = event[field];
-    }
-    for (NSString *field in @[@"traditional", @"simplified"]) {
-        NSString *next = event[field];
-        if (![next isKindOfClass:NSString.class]) continue;
-        // 同一份原文的串流重送時，避免退回只有幾個字的前綴。
-        NSString *shown = stringField(entry, field);
-        if ([event[@"partial"] boolValue] && shown.length && ![next hasPrefix:shown]) continue;
-        entry[field] = next;
-        if (next.length) [entry removeObjectForKey:@"revising"];
-    }
-    if ([event[@"message"] isKindOfClass:NSString.class])
-        entry[[phase isEqual:@"review"] ? @"reviewMessage" : @"message"] = event[@"message"];
-    if (![phase isEqual:@"review"]) {
-        unsigned long long number = MAX(0LL, part.longLongValue);
-        if (![uid isEqual:currentCue] && ((number && number > newestCue) || (!number && !previous))) {
-            previousCandidate = desktopExpired ? nil : currentCue;
-            [self queueCompletedCue:previousCandidate];
-            newestCue = MAX(newestCue, number);
-            currentCue = uid;
-            lines = @{@"source":[CaptionLine new], @"traditional":[CaptionLine new], @"simplified":[CaptionLine new]};
-        }
-        if ([currentCue isEqual:uid]) [self presentEntry:entry];
-        else [self queueCompletedCue:uid];
+    if (!number || number > newestCue) {
+        previousCandidate = desktopExpired ? nil : currentCue;
+        [self queueCompletedCue:previousCandidate];
+        newestCue = MAX(newestCue, number);
+        currentCue = uid;
+        lines = @{@"source":[CaptionLine new], @"traditional":[CaptionLine new], @"simplified":[CaptionLine new]};
+        [self presentEntry:entry];
         [self advanceReading];
-        if (!currentCue) [self armExpiry];
-    } else if ([uid isEqual:currentCue] || [uid isEqual:readingCue] || [uid isEqual:previousCandidate]) {
-        [self updateDesktop];
     }
     [self updateHistory:uid];
 }
 
 - (void)presentEntry:(NSDictionary *)entry {
-    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    BOOL animate = !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
-    for (NSString *field in lines) {
-        lines[field].provisional = [field isEqual:@"source"] ? [entry[@"phase"] isEqual:@"draft"] : ![entry[@"phase"] isEqual:@"final"];
-        [lines[field] setText:stringField(entry, field) at:now animate:animate];
-    }
+    for (NSString *field in lines)
+        [lines[field] setText:stringField(entry, field) at:0 animate:NO];
     desktopExpired = NO;
     [expiry invalidate];
     expiry = nil;
-    if (!animation && animate) {
-        animation = [NSTimer timerWithTimeInterval:1.0 / 60 target:self selector:@selector(animate:) userInfo:nil repeats:YES];
-        [NSRunLoop.mainRunLoop addTimer:animation forMode:NSRunLoopCommonModes];
-    }
-    if (!animation) [self armExpiry];
+    [self armExpiry];
 }
 
 - (void)armExpiry {
-    if (animation || expiry || (!currentCue && !readingCue) || desktopExpired || paused || pauseRequested) return;
+    if (expiry || (!currentCue && !readingCue) || desktopExpired || paused || pauseRequested) return;
     expiry = [NSTimer timerWithTimeInterval:12 target:self selector:@selector(expireDesktop:) userInfo:nil repeats:NO];
     [NSRunLoop.mainRunLoop addTimer:expiry forMode:NSRunLoopCommonModes];
-}
-
-- (void)animate:(NSTimer *)timer {
-    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    BOOL changed = NO, pending = NO;
-    for (CaptionLine *line in lines.allValues) {
-        if ([line advanceAt:now]) changed = YES;
-        if ([line needsFrameAt:now]) pending = YES;
-    }
-    if (changed) [self updateHistory:currentCue];
-    if ([self usingDeck]) {
-        if (changed) [self updateDesktop];
-    } else if (desktopSwitch.state == NSControlStateValueOn) desktop.panel.contentView.needsDisplay = YES;
-    if (!pending) { [timer invalidate]; animation = nil; [self armExpiry]; }
 }
 
 - (void)expireDesktop:(NSTimer *)timer {
@@ -720,7 +958,6 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
 
 - (void)endCurrentCue {
     NSString *old = currentCue;
-    [animation invalidate]; animation = nil;
     [expiry invalidate]; expiry = nil;
     currentCue = nil;
     lines = nil;
@@ -737,11 +974,6 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     if ([item[@"offeredForReading"] boolValue] || !readingText(item).length) return;
     if (![item[@"phase"] isEqual:@"final"] && !sourceFallback(item)) return;
     item[@"offeredForReading"] = @YES;
-    if (!currentCue) {
-        // 後一句草稿可能已撤回。較早、現在才完成的譯文仍是最後可讀的一句。
-        desktopExpired = NO;
-        [expiry invalidate]; expiry = nil;
-    }
     // 上欄可等候三份定稿。超出時仍可在控制視窗讀到每一份，當句不因閱讀佇列延遲。
     if (readingQueue.count >= 3) [readingQueue removeObjectAtIndex:0];
     [readingQueue addObject:uid];
@@ -753,8 +985,6 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
     if (paused || pauseRequested) { [self updateDesktop]; return; }
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
     if (readingCue && !captions[readingCue]) { readingCue = nil; readingContent = nil; }
-    // 先核對正在看的定稿是否剛更正，再決定能否讓位。
-    if (readingCue) [self timeReadingText:readingText(captions[readingCue]) at:now];
     if (!readingCue || now >= readUntil) {
         while (readingQueue.count && !captions[readingQueue.firstObject]) [readingQueue removeObjectAtIndex:0];
         if (readingQueue.count) {
@@ -817,7 +1047,6 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
             if ((i == 0 && variants.selectedSegment == 1) || (i == 1 && variants.selectedSegment == 0)) continue;
             CaptionLine *line = previousLines[i];
             NSString *text = fallback ? (prior.count ? @"" : stringField(item, @"source")) : stringField(item, fields[i]);
-            line.provisional = ![item[@"phase"] isEqual:@"final"] && !fallback;
             [line setText:text at:0 animate:NO];
             [prior addObject:line];
         }
@@ -839,18 +1068,15 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
 }
 
 - (NSString *)noticeForEntry:(NSDictionary *)item {
-    if ([item[@"revising"] boolValue]) return @"暫譯修訂中";
     if (sourceFallback(item)) return @"翻譯暫不可用 · 顯示原文";
-    if (![item[@"review"] isEqual:@"different"]) return @"";
-    NSString *message = stringField(item, @"reviewMessage");
-    if ([message isEqual:@"請核對兩份原文"]) return @"複核有差異";
-    return message;
+    return @"";
 }
 
 - (void)updateDesktopControls {
     BOOL remote = [self usingDeck];
     BOOL on = desktopSwitch.state == NSControlStateValueOn;
     desktopMode.selectedSegment = desktop.framed ? 1 : 0;
+    desktopOptions.hidden = !on || remote;
     desktopMode.hidden = remote;
     desktopMode.enabled = on && !remote;
     moveDesktop.hidden = remote || desktop.framed;
@@ -904,8 +1130,11 @@ static void addOption(NSPopUpButton *menu, NSString *title, NSString *code) {
 static void appendLine(NSMutableAttributedString *text, NSString *line, CGFloat size,
                        NSColor *color, NSFontWeight weight) {
     if (!line.length) return;
+    NSMutableParagraphStyle *paragraph = [NSMutableParagraphStyle new];
+    paragraph.lineSpacing = 2;
+    paragraph.paragraphSpacing = size >= 15 ? 4 : 1;
     NSDictionary *style = @{NSFontAttributeName:[NSFont systemFontOfSize:size weight:weight],
-                            NSForegroundColorAttributeName:color};
+                            NSParagraphStyleAttributeName:paragraph, NSForegroundColorAttributeName:color};
     [text appendAttributedString:[[NSAttributedString alloc] initWithString:[line stringByAppendingString:@"\n"]
                                                                  attributes:style]];
 }
@@ -920,38 +1149,27 @@ static void appendLine(NSMutableAttributedString *text, NSString *line, CGFloat 
     NSMutableAttributedString *display = [NSMutableAttributedString new];
     NSDictionary *item = captions[uid];
     NSString *phase = item[@"phase"];
-    BOOL active = [uid isEqual:currentCue];
-    BOOL provisional = [phase isEqual:@"original"] && stringField(item, @"traditional").length;
-    BOOL draft = provisional || [phase isEqual:@"draft"] || [phase isEqual:@"translating"];
     NSString *(^field)(NSString *) = ^NSString *(NSString *name) {
-        if (!active) return stringField(item, name);
-        NSString *visible = lines[name].visibleText;
-        return visible.length ? visible : @" ";
+        return stringField(item, name);
     };
     if (showSource.state == NSControlStateValueOn || [phase isEqual:@"translation_error"] || [phase isEqual:@"translation_skipped"])
         appendLine(display, field(@"source"), fontSize * 0.81, NSColor.secondaryLabelColor, NSFontWeightRegular);
-    NSColor *ink = draft ? NSColor.secondaryLabelColor : NSColor.labelColor;
+    NSColor *ink = NSColor.labelColor;
     NSInteger mode = variants.selectedSegment;
     if (mode != 1) appendLine(display, field(@"traditional"), fontSize, ink, NSFontWeightMedium);
     if (mode != 0) appendLine(display, field(@"simplified"), fontSize, ink, NSFontWeightMedium);
-    NSString *note = provisional || [phase isEqual:@"translating"] ? @"暫譯" : (draft ? @"暫定" : @"");
-    if ([item[@"revising"] boolValue]) note = @"暫譯修訂中";
+    NSString *note = @"";
     if ([phase isEqual:@"translation_error"]) note = @"翻譯失敗，已保留原文";
     if ([phase isEqual:@"translation_skipped"] && !stringField(item, @"message").length) note = @"未翻譯，已保留原文";
-    appendLine(display, (active && !note.length) ? @" " : note, MAX(12, fontSize * 0.62), NSColor.systemOrangeColor, NSFontWeightRegular);
-    appendLine(display, stringField(item, @"message"), MAX(12, fontSize * 0.62), NSColor.systemOrangeColor, NSFontWeightRegular);
-    NSString *review = stringField(item, @"review");
-    note = @"";
-    if ([review isEqual:@"different"]) note = [@"複核原文有異　" stringByAppendingString:stringField(item, @"alternate")];
-    else if ([review isEqual:@"unavailable"]) note = @"複核暫時無法使用";
     appendLine(display, note, MAX(12, fontSize * 0.62), NSColor.systemOrangeColor, NSFontWeightRegular);
-    appendLine(display, stringField(item, @"reviewMessage"), MAX(12, fontSize * 0.62), NSColor.systemOrangeColor, NSFontWeightRegular);
+    appendLine(display, stringField(item, @"message"), MAX(12, fontSize * 0.62), NSColor.systemOrangeColor, NSFontWeightRegular);
     NSString *code = stringField(item, @"language"), *engine = stringField(item, @"recognizer");
     if (code.length && engine.length && display.length) {
         NSString *hint = [NSString stringWithFormat:@"來源語碼 %@ · 辨識模型 %@", code, engine];
         [display addAttribute:NSToolTipAttributeName value:hint range:NSMakeRange(0, display.length)];
     }
-    if (![uid isEqual:order.lastObject]) appendLine(display, @" ", fontSize * 0.3, ink, NSFontWeightRegular);
+    // 段距屬於本句。加入下一句時不重寫上一段的文字、顏色或換行。
+    if (display.length) appendLine(display, @" ", 11, ink, NSFontWeightRegular);
     return display;
 }
 
@@ -962,11 +1180,73 @@ static void appendLine(NSMutableAttributedString *text, NSString *line, CGFloat 
     return transcript.textContainerOrigin.y + NSMinY(rect);
 }
 
+- (void)scrollToLatest {
+    [transcript.layoutManager ensureLayoutForTextContainer:transcript.textContainer];
+    NSClipView *clip = scroll.contentView;
+    CGFloat bottom = MAX(0, NSHeight(transcript.frame) - NSHeight(clip.bounds));
+    [clip scrollToPoint:NSMakePoint(0, bottom)];
+    [scroll reflectScrolledClipView:clip];
+}
+
+- (void)returnToLive:(id)sender {
+    (void)sender;
+    changingTranscript = YES;
+    transcript.selectedRange = NSMakeRange(transcript.string.length, 0);
+    readingHistory = NO;
+    backToLive.hidden = YES;
+    [self scrollToLatest];
+    changingTranscript = NO;
+}
+
+- (void)historyPositionChanged:(NSNotification *)notification {
+    NSRect viewport = scroll.contentView.bounds;
+    BOOL resized = !NSEqualSizes(viewport.size, viewportSize);
+    viewportSize = viewport.size;
+    if (changingTranscript || !order.count) return;
+    // 排版或視窗變窄時仍要貼住末行，只有讀者的捲動和選字會進入回看。
+    if (resized && !readingHistory && !transcript.selectedRange.length) {
+        [self returnToLive:nil];
+        return;
+    }
+    readingHistory = transcript.selectedRange.length || NSMaxY(viewport) < NSHeight(transcript.frame) - 2;
+    backToLive.hidden = !readingHistory;
+}
+
+// 按行保留已讀的共同開頭。一次編輯內由後向前替換變動的尾段，避免清空及重新打字。
+static BOOL updatePhrase(NSTextStorage *storage, NSUInteger offset,
+                         NSAttributedString *old, NSAttributedString *next) {
+    if (!old.length) return NO;
+    NSArray<NSString *> *a = [old.string componentsSeparatedByString:@"\n"];
+    NSArray<NSString *> *b = [next.string componentsSeparatedByString:@"\n"];
+    if (a.count != b.count) return NO;
+    NSUInteger oldEnd = old.length, newEnd = next.length;
+    [storage beginEditing];
+    for (NSInteger i = (NSInteger)a.count - 1; i >= 0; --i) {
+        NSString *first = a[i], *second = b[i];
+        NSUInteger common = [first commonPrefixWithString:second options:NSLiteralSearch].length;
+        NSRange lhs = NSMakeRange(oldEnd - first.length, first.length);
+        NSRange rhs = NSMakeRange(newEnd - second.length, second.length);
+        if (common && ![[old attributedSubstringFromRange:NSMakeRange(lhs.location, common)]
+                         isEqualToAttributedString:[next attributedSubstringFromRange:NSMakeRange(rhs.location, common)]])
+            common = 0;
+        if (common != lhs.length || common != rhs.length) {
+            NSRange change = NSMakeRange(offset + lhs.location + common, lhs.length - common);
+            NSRange replacement = NSMakeRange(rhs.location + common, rhs.length - common);
+            [storage replaceCharactersInRange:change withAttributedString:[next attributedSubstringFromRange:replacement]];
+        }
+        if (i) { oldEnd = lhs.location - 1; newEnd = rhs.location - 1; }
+    }
+    [storage endEditing];
+    return YES;
+}
+
 - (void)updateHistory:(NSString *)changed {
     BOOL structure = ![order isEqualToArray:historyKeys ?: @[]];
     if (changed && !structure && !captions[changed]) return;
     NSPoint origin = scroll.contentView.bounds.origin;
-    BOOL follow = NSMaxY(scroll.documentVisibleRect) >= NSHeight(transcript.bounds) - 18 && !transcript.selectedRange.length;
+    changingTranscript = YES;
+    if (!order.count) readingHistory = NO;
+    BOOL follow = !readingHistory;
     // 記住正在回看的片段與它距視窗頂端的像素。較早的補譯或淘汰不應移走這個錨點。
     NSUInteger offset = 0;
     NSString *anchor = nil;
@@ -984,7 +1264,7 @@ static void appendLine(NSMutableAttributedString *text, NSString *line, CGFloat 
     offset = 0;
     NSTextStorage *storage = transcript.textStorage;
     if (structure) {
-        // 片段只會從尾端加入。移除被撤回或淘汰的片段時也保留其他段落及其選取範圍。
+        // 淘汰舊段落後依序插入或更新，保留其他段落及其選取範圍。
         for (NSString *uid in historyKeys) {
             NSUInteger length = historyBlocks[uid].length;
             if (captions[uid]) { offset += length; continue; }
@@ -996,9 +1276,10 @@ static void appendLine(NSMutableAttributedString *text, NSString *line, CGFloat 
     NSUInteger anchorOffset = NSNotFound;
     for (NSString *uid in order) {
         NSAttributedString *old = historyBlocks[uid];
-        if (!changed || structure || [changed isEqual:uid]) {
+        if (!old || !changed || [changed isEqual:uid]) {
             NSAttributedString *block = [self historyBlock:uid];
-            if (!old || ![block isEqualToAttributedString:old]) {
+            if ((!old || ![block isEqualToAttributedString:old]) &&
+                !(changed && [changed isEqual:uid] && updatePhrase(storage, offset, old, block))) {
                 [storage replaceCharactersInRange:NSMakeRange(offset, old.length) withAttributedString:block];
             }
             historyBlocks[uid] = block;
@@ -1006,25 +1287,24 @@ static void appendLine(NSMutableAttributedString *text, NSString *line, CGFloat 
         if ([anchor isEqual:uid]) anchorOffset = offset;
         offset += historyBlocks[uid].length;
     }
-    if (structure) historyKeys = [order copy];
+    if (structure) {
+        historyKeys = [order copy];
+        [self updateWorkspace];
+    }
     [transcript.layoutManager ensureLayoutForTextContainer:transcript.textContainer];
-    if (follow && structure && storage.length) {
-        [transcript scrollRangeToVisible:NSMakeRange(storage.length, 0)];
+    if (follow) {
+        [self scrollToLatest];
     } else {
         if (anchorOffset != NSNotFound) origin.y = [self topOfCharacter:anchorOffset] + delta;
-        if (follow && currentCue && [currentCue isEqual:order.lastObject] && [changed isEqual:currentCue]) {
-            // 只在新增文字實際跨出視窗時向下跟讀；短修訂不會把整頁拉到底。
-            NSUInteger end = storage.length;
-            while (end && [[NSCharacterSet whitespaceAndNewlineCharacterSet] characterIsMember:[storage.string characterAtIndex:end - 1]]) end--;
-            if (end) origin.y = MAX(origin.y, [self topOfCharacter:end - 1] + fontSize * 1.4 - NSHeight(scroll.contentView.bounds));
-        }
         [scroll.contentView scrollToPoint:origin];
         [scroll reflectScrolledClipView:scroll.contentView];
     }
+    backToLive.hidden = follow;
+    changingTranscript = NO;
 }
 
-- (void)changeSize:(NSButton *)sender {
-    fontSize = MIN(46, MAX(15, fontSize + sender.tag * 2));
+- (void)changeSize:(NSSegmentedControl *)sender {
+    fontSize = MIN(46, MAX(15, fontSize + (sender.selectedSegment == 1 ? 2 : -2)));
     [self redraw:sender];
 }
 
@@ -1048,6 +1328,8 @@ static void appendLine(NSMutableAttributedString *text, NSString *line, CGFloat 
 
 - (void)clear:(id)sender {
     (void)sender;
+    for (NSString *uid in pendingSources) [self discard:uid];
+    [pendingSources removeAllObjects];
     for (NSString *uid in order) [self discard:uid];
     [order removeAllObjects];
     [captions removeAllObjects];
@@ -1067,9 +1349,10 @@ static void appendLine(NSMutableAttributedString *text, NSString *line, CGFloat 
     (void)app;
     quitting = YES;
     [deckDisplay close];
-    if (!worker) return NSTerminateNow;
-    [self requestStop];
-    return NSTerminateLater;
+    for (NSTask *task in startupChecks) if (task.running) [task terminate];
+    [startupChecks removeAllObjects];
+    if (worker) [self requestStop];
+    return worker || startingChecks ? NSTerminateLater : NSTerminateNow;
 }
 @end
 
@@ -1110,24 +1393,29 @@ static NSArray<NSString *> *packagedArguments(void) {
 }
 
 int main(int argc, const char *argv[]) {
-    (void)argv;
     @autoreleasepool {
-        if (argc != 1 && argc != 4) {
-            fprintf(stderr, "Usage: overlay PYTHON LIVE_PY PROBE\n");
+        BOOL checkOnly = argc == 2 && !strcmp(argv[1], "--check-environment");
+        if (!checkOnly && argc != 1 && argc != 4) {
+            fprintf(stderr, "Usage: overlay [--check-environment | PYTHON LIVE_PY PROBE]\n");
             return 64;
         }
         NSApplication *app = NSApplication.sharedApplication;
-        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
-        NSArray *arguments = argc == 1 ? packagedArguments() : NSProcessInfo.processInfo.arguments;
+        [app setActivationPolicy:checkOnly ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
+        NSArray *arguments = argc == 4 ? NSProcessInfo.processInfo.arguments : packagedArguments();
         if (!arguments) {
+            if (checkOnly) {
+                writeEnvironmentStatus(nil, NO);
+                return 1;
+            }
             NSAlert *notice = [NSAlert new];
             notice.messageText = @"找不到字幕所需的工作檔";
-        notice.informativeText = @"請接上建置時使用的工作碟，並確認本機 Python 環境仍在原位置。";
+            notice.informativeText = @"請接上建置時使用的工作碟，並確認本機 Python 環境仍在原位置。";
             [notice runModal];
             return 1;
         }
         __attribute__((objc_precise_lifetime)) CaptionOverlay *delegate =
             [[CaptionOverlay alloc] initWithArguments:arguments];
+        delegate.environmentCheckOnly = checkOnly;
         app.delegate = delegate;
         [app run];
     }

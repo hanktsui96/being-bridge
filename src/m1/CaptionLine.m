@@ -46,7 +46,7 @@ static NSIndexSet *revealStops(NSString *text) {
     NSUInteger readUnits = [_stops countOfIndexesInRange:NSMakeRange(0, _shown + 1)];
     BOOL wasTyping = _shown < old.length;
     _target = [text copy];
-    _stops = revealStops(text);
+    _stops = animate ? revealStops(text) : nil;
     _newestRange = NSMakeRange(0, 0);
     if (!animate || !text.length) { _shown = text.length; return; }
     // 修訂已讀部分時，對齊仍相同的句尾；否則保留已讀單位數，直接換上修正。

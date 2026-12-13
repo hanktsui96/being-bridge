@@ -2,6 +2,10 @@
 import threading
 
 from asr import ASR, QWEN_LANGUAGES, WHISPER_LANGUAGES
+from segments import RATE
+
+
+REDETECT_BYTES = int(1.5 * RATE) * 2  # 同一句累積 1.5 秒新的單聲道 16 位元語音後重判
 
 
 def language_code(code, engine):
@@ -22,7 +26,8 @@ class Recognizers:
         self.models, self.locks = {}, {}
         self.routing = mode == "auto" and language == "auto"
         self.fixed = preferred(language) if mode == "auto" else mode
-        self.routed_id, self.routed_frames = None, 0
+        self.routed_id = None
+        self.detected = (b"", None)
         # 手動語種只載所需模型。全域自動先用 Whisper 辨別語種。
         engines = [self.fixed]
         if self.routing or verify:
@@ -45,20 +50,34 @@ class Recognizers:
     def select(self, utterance, wav):
         if not self.routing:
             return self.fixed
-        # 同一短句的草稿沿用語種。較完整的語音可重新判斷，避免鎖定第一個詞。
-        duration = len(utterance.pcm) // 2
-        new_audio = duration - self.routed_frames
-        if utterance.id != self.routed_id or new_audio >= (24000 if utterance.draft else 6400):
-            code, _ = self.models["whisper"].detect_language(wav)
+        # 短草稿沿用本句語種，停頓和定稿按完整音訊重判。相同音訊只預判一次。
+        previous, _ = self.detected
+        if (utterance.id != self.routed_id or len(wav) - len(previous) >= REDETECT_BYTES
+                or ((utterance.near_end or not utterance.draft) and wav != previous)):
+            code, confidence = self.models["whisper"].detect_language(wav)
             self.fixed = preferred(code)
-            self.routed_id, self.routed_frames = utterance.id, duration
+            self.routed_id = utterance.id
+            self.detected = wav, code if confidence >= .8 else None
         return self.fixed
 
     def decode(self, engine, wav):
         model = self.models[engine]
         with self.locks[engine]:
-            text = model.transcribe(wav, language_code(self.language, engine))
+            language = language_code(self.language, engine)
+            if self.routing and engine == "whisper":
+                # 只重用 Whisper 自己對完全相同音訊的高信心判斷。重聽、換句或低信心仍自動判斷。
+                sampled, code = self.detected
+                if code in WHISPER_LANGUAGES and wav == sampled:
+                    language = code
+            text = model.transcribe(wav, language)
             return text, model.last_language or self.language
+
+    def confirm_cantonese(self, wav):
+        """自動辨識把粵英混語轉成國語時，只指定音訊語種，不提供任何待核對文字。"""
+        if self.language != "auto":
+            raise ValueError("手動指定的語言不能由複核變更")
+        with self.locks["whisper"]:
+            return self.models["whisper"].transcribe(wav, "yue")
 
     def secondary(self, primary, detected):
         other = "whisper" if primary == "qwen" else "qwen"

@@ -1,4 +1,4 @@
-"""指定播放器的端到端驗收。--prepare 只建音源；--quick、--soak 按實際時間播放。"""
+"""本機字幕驗收。預設按原速直接讀檔，只有 --playback 會啟動播放器與系統音訊擷取。"""
 import argparse
 from array import array
 from collections import Counter
@@ -38,8 +38,8 @@ CASES = [
 ]
 
 
-def add_music(pcm, sample_rate):
-    """固定旋律，整段均方根比含停頓的測句低 20 分貝。測試不依賴外部音源。"""
+def add_music(pcm, sample_rate, music_db=20):
+    """固定旋律，整段均方根比含停頓的測句低 music_db 分貝。測試不依賴外部音源。"""
     notes = (261.63, 329.63, 392., 523.25, 493.88, 392., 329.63, 293.66)
     phases = [0., 0., 0.]
     harmonies = [(2 * math.pi * 2 ** (n / 12) / sample_rate, gain)
@@ -53,11 +53,11 @@ def add_music(pcm, sample_rate):
             phases[k] += step * frequency
             value += gain * (math.sin(phases[k]) + .15 * math.sin(2 * phases[k]))
         bed.append(value * (.7 + .3 * math.cos(2 * math.pi * seconds / .45)))
-    scale = .1 * math.sqrt(sum(x*x for x in pcm) / sum(x*x for x in bed))
+    scale = 10 ** (-music_db / 20) * math.sqrt(sum(x*x for x in pcm) / sum(x*x for x in bed))
     return array("h", (max(-32768, min(32767, round(a + scale*b))) for a, b in zip(pcm, bed)))
 
 
-def timeline(work, soak, regenerate, dense, music=False):
+def timeline(work, soak, regenerate, dense, music=False, gap=.9, music_db=20):
     fixtures = work / "fixtures"
     fixtures.mkdir(exist_ok=True)
     reference_list = fixtures / "references.json"
@@ -89,8 +89,10 @@ def timeline(work, soak, regenerate, dense, music=False):
             lead_frames = LEAD * RATE
             if dense and plan:
                 # 計入原 WAV 的起訖靜音，由上一句可聞尾端算到下一句可聞開端。
-                desired = round((plan[-1]["end"] + 0.9) * RATE)
-                lead_frames = max(0, desired - first_frame - audible[0])
+                desired = round((plan[-1]["end"] + gap) * RATE)
+                lead_frames = desired - first_frame - audible[0]
+                if lead_frames < 0:
+                    raise ValueError(f"{name} 原有的頭尾靜音已超過指定句距")
             start_frame = first_frame + lead_frames
             plan.append(dict(name=name, voice=voice, reference=reference,
                              pcm_sha256=hashlib.sha256(pcm).hexdigest(),
@@ -102,7 +104,8 @@ def timeline(work, soak, regenerate, dense, music=False):
             target.writeframes(bytes(40 * RATE * 2))  # 即使辨識結束較慢，也不重播首句。
     if music:
         with wave.open(str(clip), "rb") as src:
-            mixed = add_music(array("h", src.readframes(math.ceil((plan[-1]["end"] + 2) * RATE))), RATE)
+            samples = array("h", src.readframes(math.ceil((plan[-1]["end"] + 2) * RATE)))
+            mixed = add_music(samples, RATE, music_db)
         clip = work / "tmp" / "m1-quick-music.wav"
         with wave.open(str(clip), "wb") as output:
             output.setparams((1, 2, RATE, 0, "NONE", "NONE"))
@@ -189,18 +192,30 @@ def review_cues(case, segments):
     return missing
 
 
-def experiment(work, soak, asr, seconds, clip, plan, record, verify):
-    player = subprocess.Popen([work / "m0_player", clip], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    pipeline = None
+def experiment(work, soak, asr, seconds, clip, plan, record, verify, cue_check=review_cues, *, playback=False):
+    """量測已知時間軸。直接讀檔與真機播放共用字幕流程、配對和計分。"""
+    player = pipeline = None
     try:
-        player_command(player)
-        player_command(player, "pause")
-        cmd = ["bash", ROOT / "scripts/run_m1.sh", "--pid", str(player.pid), "--json",
-               "--asr", asr, "--mute-source", "--seconds", str(seconds)]
+        # 檔案探針按樣本數自行結束，額外 5 秒只用於防止輸入異常時久候。
+        limit = seconds if playback else seconds + 5
+        cmd = ["bash", ROOT / "scripts/run_m1.sh", "--json", "--asr", asr, "--seconds", str(limit)]
+        if playback:
+            player = subprocess.Popen([work / "m0_player", clip], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, text=True)
+            player_command(player)
+            player_command(player, "pause")
+            cmd.extend(["--pid", str(player.pid), "--mute-source"])
+        else:
+            # 以檔案探針取代系統擷取。只把本測試程序的編號傳給它，從不搜尋其他程序。
+            probe = Path(__file__).resolve().with_name("fixture_probe.py")
+            if not probe.is_file() or not os.access(probe, os.X_OK):
+                raise RuntimeError("測試檔案探針不可執行，未啟動播放或音訊擷取")
+            cmd.extend(["--probe", str(probe), "--pid", str(os.getpid())])
         if verify:
             cmd.append("--verify")
         launched = time.monotonic()
-        pipeline = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        pipeline = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL if playback else subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     start_new_session=True, text=True, errors="replace")
         events = queue.Queue()
         for pipe, channel in [(pipeline.stdout, "stdout"), (pipeline.stderr, "stderr")]:
@@ -218,7 +233,7 @@ def experiment(work, soak, asr, seconds, clip, plan, record, verify):
                 raise TimeoutError("字幕流程未在等待期限內就緒或結束")
             if ready is not None:
                 elapsed = now - ready
-                if elapsed >= seconds - 1 and not paused:
+                if player is not None and elapsed >= seconds - 1 and not paused:
                     player_command(player, "pause")
                     paused = True
                 if elapsed >= next_sample and pipeline.poll() is None:
@@ -247,9 +262,14 @@ def experiment(work, soak, asr, seconds, clip, plan, record, verify):
                 if ready is not None:
                     raise RuntimeError("同一測試工作階段重複收到 ready")
                 ready = received - event.get("time_s", 0)
-                player_command(player, "restart")
+                if player is not None:
+                    player_command(player, "restart")
+                else:
+                    pipeline.stdin.write(json.dumps(dict(path=str(clip), seconds=seconds)) + "\n")
+                    pipeline.stdin.close()
                 offset = time.monotonic() - ready
-                record("playback_start", dict(offset_s=offset, model_load_s=received - launched))
+                record("playback_start" if playback else "file_start",
+                       dict(offset_s=offset, model_load_s=received - launched))
                 cycle_s = SLOT * len(plan)
                 for cycle in range(math.ceil(seconds / cycle_s) if soak else 1):
                     for item in plan:
@@ -265,6 +285,8 @@ def experiment(work, soak, asr, seconds, clip, plan, record, verify):
                             if k in event})
                 if phase in ("draft", "original"):
                     seg.setdefault(phase + "_at_s", event["time_s"])
+                    if event.get("source") and "first_source_at_s" not in seg:
+                        seg.update(first_source_at_s=event["time_s"], first_source=event["source"])
                 trad = event.get("traditional") or ""
                 if re.search(r"[\u3400-\u9fff\U00020000-\U0002fa1f]", trad) and "first_chinese_at_s" not in seg:
                     seg.update(first_chinese_at_s=event["time_s"], first_chinese_phase=phase,
@@ -297,11 +319,11 @@ def experiment(work, soak, asr, seconds, clip, plan, record, verify):
                 lag = max(seg["time_s"] for seg in finals) - w["end_s"]
                 latencies.append(lag)
                 w["last_final_after_reference_end_s"] = round(lag, 3)
-                w["missing_reference_cues"] = review_cues(w["case"], finals)
+                w["missing_reference_cues"] = cue_check(w["case"], finals)
                 if w["missing_reference_cues"]:
                     cue_misses[w["case"]] += 1
-            # 每個場景可含數段。取最早含中文字的譯文、最後一段確定原文及確定譯文。
-            marks = [("first_chinese", "first_chinese_at_s", min),
+            # 每個場景可含數段。原文與中文分別量首次出字和最後定稿。
+            marks = [("first_source", "first_source_at_s", min), ("first_chinese", "first_chinese_at_s", min),
                      ("last_confirmed_source", "original_at_s", max), ("last_final", "time_s", max)]
             for name, field, choose in marks:
                 times = [seg[field] for seg in w["segments"] if field in seg]
@@ -332,12 +354,14 @@ def experiment(work, soak, asr, seconds, clip, plan, record, verify):
         errors = sum(summary.get(k, 0) for k in ("dropped", "asr_errors", "translation_errors", "review_errors"))
         return int(bool(code or missing or unassigned or duplicate or errors or cue_misses or wall < seconds - 1))
     finally:
-        if player.poll() is None:
+        if player is not None and player.poll() is None:
             try:
                 player.communicate("quit\n", timeout=3)
             except subprocess.TimeoutExpired:
                 player.kill()
                 player.communicate()
+        if pipeline is not None and pipeline.stdin is not None and not pipeline.stdin.closed:
+            pipeline.stdin.close()
         if pipeline is not None and pipeline.poll() is None:
             os.killpg(pipeline.pid, signal.SIGTERM)
             try:
@@ -348,23 +372,38 @@ def experiment(work, soak, asr, seconds, clip, plan, record, verify):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__)
+    # 避免輸入縮寫時意外開啟播放器。
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     modes = ap.add_mutually_exclusive_group(required=True)
     for mode in ("prepare", "quick", "soak"):
         modes.add_argument("--" + mode, action="store_true")
     ap.add_argument("--regenerate", action="store_true", help="使用已安裝的 say 聲音重建七句 WAV")
     ap.add_argument("--asr", choices=("auto", "qwen", "whisper"), default="qwen", help="主辨識後端")
+    ap.add_argument("--playback", action="store_true",
+                    help="啟動指定的測試播放器與 macOS 擷取，可能聽到測句。預設完全不播放")
     ap.add_argument("--dense", action="store_true", help="只用於 --quick；句間可聞靜音約 0.9 秒")
     ap.add_argument("--music", action="store_true", help="短測在語音下混入低 20 分貝的合成配樂")
-    ap.add_argument("--no-verify", action="store_true", help="短測也關閉第二模型複核；長測預設關閉")
+    ap.add_argument("--gap", type=float, help="密集短測的可聞句距，預設 0.9 秒")
+    ap.add_argument("--music-db", type=float, help="合成配樂比測句低多少分貝，預設 20")
+    verify_mode = ap.add_mutually_exclusive_group()
+    verify_mode.add_argument("--verify", action="store_true", help="啟用第二模型複核，含長測")
+    verify_mode.add_argument("--no-verify", action="store_true", help="關閉第二模型複核，長測預設關閉")
     ap.add_argument("--report", action="store_true", help="在被 Git 忽略的 reports/ 保存本輪合成音字幕及量測事件")
     args = ap.parse_args()
+    if args.playback and args.prepare:
+        ap.error("--prepare 只建音檔，不能搭配 --playback")
     if args.regenerate and not args.prepare:
         ap.error("--regenerate 請搭配 --prepare")
     if args.music and not (args.quick and args.dense):
         ap.error("--music 請搭配 --quick --dense")
     if args.dense and not args.quick:
         ap.error("--dense 請搭配 --quick")
+    if args.gap is not None and not (args.dense and 0 < args.gap < SLOT):
+        ap.error("--gap 請搭配 --dense，且句距必須介於 0 和 12 秒之間")
+    if args.music_db is not None and not (args.music and 0 <= args.music_db <= 100):
+        ap.error("--music-db 請搭配 --music，且差值為 0 至 100 分貝")
+    gap = .9 if args.gap is None else args.gap
+    music_db = 20 if args.music_db is None else args.music_db
     try:
         work = prepared_work_dir(ROOT, "m1")
     except ValueError as exc:
@@ -376,7 +415,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with (work / "tmp" / "m1-fixture-build.lock").open("a") as fixture_lock:
             fcntl.flock(fixture_lock, fcntl.LOCK_EX)
-            clip, plan = timeline(work, args.soak, args.regenerate, args.dense, args.music)
+            clip, plan = timeline(work, args.soak, args.regenerate, args.dense, args.music, gap, music_db)
         if args.prepare:
             print(f"fixtures={len(plan)} timeline={clip}")
             return 0
@@ -394,12 +433,15 @@ def main():
             seconds = 1800 if args.soak else SLOT * len(plan) + 2
             if args.dense:
                 seconds = math.ceil(plan[-1]["end"]) + 8
-            verify = args.quick and not args.no_verify
+            verify = args.verify or (args.quick and not args.no_verify)
             record("conditions", dict(mode=mode, asr=args.asr, dense=args.dense, music=args.music, seconds=seconds,
+                                      input="playback" if args.playback else "file",
+                                      gap_s=gap if args.dense else None, music_db=music_db if args.music else None,
                                       slot_s=None if args.dense else SLOT, source_gain=0.2,
                                       verified=verify, fixtures=plan, start=datetime.now().astimezone().isoformat()))
             try:
-                return experiment(work, args.soak, args.asr, seconds, clip, plan, record, verify)
+                return experiment(work, args.soak, args.asr, seconds, clip, plan, record, verify,
+                                  playback=args.playback)
             except Exception as exc:
                 record("error", dict(message=str(exc)))
                 raise
